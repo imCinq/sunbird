@@ -1119,15 +1119,12 @@ pub fn message_context_menu(image: &Image<'_>) -> Found<MessageMenu> {
    for target in calls(&body) {
       *call_counts.entry(target).or_default() += 1;
    }
-   let mut push_candidates = call_counts
+   let (vec_push, _, size) = call_counts
       .into_iter()
       .filter(|&(_, count)| count >= 3)
       .filter_map(|(target, count)| Some((target, count, push_stride(target)?)))
-      .collect::<Vec<_>>();
-   push_candidates.sort_unstable_by_key(|&(_, count, _)| std::cmp::Reverse(count));
-   let [(vec_push, _, size)] = *push_candidates.as_slice() else {
-      return Err("Vec<MenuItem>::push not found".to_owned());
-   };
+      .max_by_key(|&(target, count, _)| (count, std::cmp::Reverse(target)))
+      .ok_or("Vec<MenuItem>::push not found")?;
 
    // `with_color` sits between `with_icon` and `push`, called with `mov w1, #2`
    // (danger) on destructive actions.

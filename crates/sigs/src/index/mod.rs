@@ -22,7 +22,7 @@ use std::{
 
 use phoenix_hook::{
    arm64::Insn,
-   image::Image,
+   image::{Format, Image},
 };
 
 pub use crate::index::op::{
@@ -310,7 +310,21 @@ impl<'img> Index<'img> {
          .unwrap_or(self.base);
       let max_rva = max_end.saturating_sub(self.base);
       let shift = max_rva.bit_width().saturating_sub(4);
-      let seed_arm64 = seed && u32::try_from(max_rva).is_ok();
+      // The hook scanner follows veneers when LC_FUNCTION_STARTS is absent.
+      // Overlapping mappings can also make function reads disagree with the
+      // hook scanner, which reads each executable segment directly.
+      let seed_arm64 = seed
+         && self.image.format == Format::MachO
+         && self.image.function_starts.is_some()
+         && u32::try_from(max_rva).is_ok()
+         && self.image.segments.iter().enumerate().all(|(i, seg)| {
+            !seg.executable
+               || self.image.segments.iter().enumerate().all(|(j, other)| {
+                  i == j
+                     || seg.addr >= other.addr.saturating_add(other.bytes.len())
+                     || other.addr >= seg.addr.saturating_add(seg.bytes.len())
+               })
+         });
       let parts = across(functions, |part| {
          let mut calls: [Vec<u64>; 16] = std::array::from_fn(|_| Vec::new());
          let mut addrs: [Vec<u64>; 16] = std::array::from_fn(|_| Vec::new());
@@ -330,25 +344,21 @@ impl<'img> Index<'img> {
                      .find(|seg| seg.executable && seg.contains(start))
                })
                .flatten();
-            let seed_this = exec_seg.is_some_and(|seg| {
-               let aligned = (start - seg.addr).is_multiple_of(4);
+            let warm_prefix = exec_seg.and_then(|seg| {
+               let offset = start - seg.addr;
+               let aligned = offset.is_multiple_of(4);
                all_valid &= aligned;
-               aligned
+               aligned.then(|| Self::exec_warm_prefix(&seg.bytes, offset))
             });
-            let warm_prefix = if seed_this {
-               self.exec_warm_prefix(start)
-            } else {
-               &[]
-            };
             aarch64_table_refs(
                code,
-               warm_prefix,
+               warm_prefix.unwrap_or_default(),
                start,
                end,
                self.base,
                max_end,
                shift,
-               seed_this,
+               warm_prefix.is_some(),
                &mut calls,
                &mut addrs,
                &mut arm64_refs,
@@ -390,21 +400,8 @@ impl<'img> Index<'img> {
    /// Returns up to `PAIR_REACH` instructions immediately before `start` inside
    /// the same executable segment so seeded arm64 `adrp` lookback matches
    /// `arm64::scan_chunk_refs`.
-   fn exec_warm_prefix(&self, start: usize) -> &[u8] {
-      let max_bytes = op::PAIR_REACH * 4;
-      let Some(seg) = self
-         .image
-         .segments
-         .iter()
-         .find(|seg| seg.executable && seg.contains(start))
-      else {
-         return &[];
-      };
-      let offset = start - seg.addr;
-      let warm_start = offset.saturating_sub(max_bytes);
-      // Keep 4-byte instruction alignment relative to `seg.addr`.
-      let aligned_start = warm_start + ((offset - warm_start) % 4);
-      &seg.bytes[aligned_start..offset]
+   fn exec_warm_prefix(bytes: &[u8], offset: usize) -> &[u8] {
+      &bytes[offset.saturating_sub(op::PAIR_REACH * 4)..offset]
    }
 
    /// Scans executable bytes outside `functions` into `arm64_buckets` so the
@@ -432,7 +429,7 @@ impl<'img> Index<'img> {
             }
             if fn_start > cursor {
                let code = &seg.bytes[cursor - seg_start..fn_start - seg_start];
-               let warm_prefix = self.exec_warm_prefix(cursor);
+               let warm_prefix = Self::exec_warm_prefix(&seg.bytes, cursor - seg_start);
                aarch64_table_refs(
                   code,
                   warm_prefix,
@@ -451,7 +448,7 @@ impl<'img> Index<'img> {
          }
          if cursor < seg_end {
             let code = &seg.bytes[cursor - seg_start..];
-            let warm_prefix = self.exec_warm_prefix(cursor);
+            let warm_prefix = Self::exec_warm_prefix(&seg.bytes, cursor - seg_start);
             aarch64_table_refs(
                code,
                warm_prefix,

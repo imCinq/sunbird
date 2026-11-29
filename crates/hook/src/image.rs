@@ -1607,6 +1607,17 @@ impl Image<'_> {
             let bytes: &[u8] = &segment.bytes;
             let base = segment.addr;
             let finder = &finder;
+            let scan_chunk = |from: usize| {
+               let exclusive_end = (from + chunk).min(bytes.len());
+               let scan_end = (exclusive_end + overlap).min(bytes.len());
+               finder
+                  .find_iter(&bytes[from..scan_end])
+                  .filter_map(|offset| {
+                     let pos = from + offset;
+                     (pos < exclusive_end).then_some(base + pos)
+                  })
+                  .collect::<Vec<usize>>()
+            };
             let parts: Vec<Vec<usize>> = std::thread::scope(|scope| {
                #[expect(
                   clippy::needless_collect,
@@ -1615,22 +1626,19 @@ impl Image<'_> {
                let handles: Vec<_> = (0..bytes.len())
                   .step_by(chunk)
                   .map(|from| {
-                     scope.spawn(move || {
-                        let exclusive_end = (from + chunk).min(bytes.len());
-                        let scan_end = (exclusive_end + overlap).min(bytes.len());
-                        finder
-                           .find_iter(&bytes[from..scan_end])
-                           .filter_map(|offset| {
-                              let pos = from + offset;
-                              (pos < exclusive_end).then_some(base + pos)
-                           })
-                           .collect::<Vec<usize>>()
-                     })
+                     let worker = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || scan_chunk(from));
+                     (from, worker)
                   })
                   .collect();
                handles
                   .into_iter()
-                  .map(|handle| handle.join().unwrap_or_default())
+                  .map(|(from, worker)| {
+                     worker
+                        .ok()
+                        .and_then(|handle| handle.join().ok())
+                        .unwrap_or_else(|| scan_chunk(from))
+                  })
                   .collect()
             });
             let mut min_next = 0usize;
