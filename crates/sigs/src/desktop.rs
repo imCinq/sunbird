@@ -828,6 +828,8 @@ pub struct StyleOffsets {
    pub font_size:       usize,
    pub line_height:     usize,
    pub font_family:     usize,
+   /// `Option<FontWeight>`, which builds from before it may not print.
+   pub font_weight:     Option<usize>,
    pub text_color:      usize,
    pub white_space:     usize,
    pub flex_shrink:     usize,
@@ -986,6 +988,7 @@ pub(crate) fn style_from_fields(
       font_size: get("text.font_size")?,
       line_height: get("text.line_height")?,
       font_family: get("text.font_family")?,
+      font_weight: fields.get("text.font_weight").copied(),
       text_color: get("text.color")?,
       white_space: get("text.white_space")?,
       flex_shrink: get("flex_shrink")?,
@@ -1018,6 +1021,7 @@ pub(crate) fn style_from_fields(
       (style.font_size, 8),
       (style.line_height, 8),
       (style.font_family, 24),
+      (style.font_weight.unwrap_or_default(), 8),
       (style.text_color, 20),
       (style.white_space, 1),
       (style.flex_shrink, 8),
@@ -2877,7 +2881,9 @@ pub fn wayland_frame(image: &Image<'_>) -> Found<WaylandFrame> {
 #[derive(Clone, Copy, Debug)]
 pub struct VaScalerSkip {
    pub at:    usize,
-   pub patch: &'static [u8],
+   /// The first `len` bytes are written.
+   pub patch: [u8; 4],
+   pub len:   usize,
 }
 
 /// The `jne` before the `vapostproc` lookup that jumps where a failed lookup
@@ -2907,14 +2913,15 @@ pub fn va_scaler_lookup(image: &Image<'_>) -> Found<VaScalerSkip> {
             return None;
          }
          // `jne rel8` becomes `jmp rel8`, `jne rel32` a `nop` and `jmp rel32`.
-         let patch: &'static [u8] = match image.read(skip.addr, 2)? {
-            [0x75, _] => &[0xEB],
-            [0x0F, 0x85] => &[0x90, 0xE9],
+         let (patch, len) = match image.read(skip.addr, 2)? {
+            [0x75, _] => ([0xEB, 0, 0, 0], 1),
+            [0x0F, 0x85] => ([0x90, 0xE9, 0, 0], 2),
             _ => return None,
          };
          Some(VaScalerSkip {
             at: skip.addr,
             patch,
+            len,
          })
       })
       .collect::<Vec<_>>();
@@ -3864,7 +3871,8 @@ pub struct ScaleFadeLayout {
 #[derive(Debug, Clone, Copy)]
 pub struct ScaleFade {
    pub into_any:   usize,
-   pub caller_loc: usize,
+   /// `None` where `into_any` takes no `Location` (Linux arm64).
+   pub caller_loc: Option<usize>,
    pub layout:     ScaleFadeLayout,
 }
 

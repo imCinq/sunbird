@@ -49,15 +49,16 @@ const HEAD: usize = 40;
 /// `b memcpy`. Every copy must agree.
 pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
    let sp = ix.isa.sp();
+   let len = ix.isa.arg(2).ok_or("ISA has no arg2 register")?;
    let candidates = if ix.isa == crate::index::Isa::Aarch64 {
       // Pre-filter on raw words to avoid decoding 40 instructions of all ~300k functions:
-      // `shape()` requires an `adrp` (for the builder vtable), a non-SP `add #imm` (for
-      // `props` field address), and an 8-byte store off a non-SP base (for `tag` at +0).
+      // `shape()` requires an address load for the builder vtable, an `add #imm` for
+      // the props field, and an 8-byte store off a non-SP base for the tag at +0.
       ix.heads_arm64_words(HEAD, |words| {
-         let (mut has_adrp, mut has_add, mut has_store0) = (false, false, false);
+         let (mut has_addr, mut has_add, mut has_store0) = (false, false, false);
          for &w in words {
-            if w & 0x9F00_0000 == 0x9000_0000 {
-               has_adrp = true;
+            if w & 0x1F00_0000 == 0x1000_0000 {
+               has_addr = true;
             } else if w & 0x7F80_0000 == 0x1100_0000 && ((w >> 5) & 31) != 31 {
                has_add = true;
             } else if ((w & 0xFFFF_FC00 == 0xF900_0000)
@@ -67,7 +68,7 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
             {
                has_store0 = true;
             }
-            if has_adrp && has_add && has_store0 {
+            if has_addr && has_add && has_store0 {
                return true;
             }
          }
@@ -80,10 +81,13 @@ pub fn submenu(ix: &Index<'_>) -> Found<SubmenuLayout> {
       .iter()
       .filter_map(|func| {
          shape(&func.head(HEAD), sp, |target| {
-            func
-               .outlined(target, 4)?
-               .iter()
-               .find_map(|step| imm(step.op))
+            // The length goes to memcpy's third argument.
+            ix.outlined(target, 4)?.iter().find_map(|step| {
+               match step.op {
+                  Op::Imm { reg, value } if reg == len => Some(value),
+                  _ => None,
+               }
+            })
          })
       })
       .collect::<Vec<_>>();
