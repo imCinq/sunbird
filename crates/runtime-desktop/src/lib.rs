@@ -21,6 +21,7 @@ mod discord_version;
 mod edge_scroll;
 mod double_click;
 mod emoji;
+#[cfg(target_os = "macos")] mod external_browser;
 mod fetch;
 mod forward;
 mod gateway_send;
@@ -244,6 +245,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
          "launcher.conf exists but cannot be read, leaving build expiry as shipped"
       ),
    }
+   #[cfg(target_os = "macos")]
+   external_browser::init(home);
    settings::install(&image, &ix);
    critical(
       "gpui",

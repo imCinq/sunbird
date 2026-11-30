@@ -405,6 +405,8 @@ enum Action {
    ToggleAutoUpdate,
    ReloadAll,
    OpenDevTools,
+   #[cfg(target_os = "macos")]
+   ChooseExternalBrowser,
    JoinServer,
    CheckUpdates,
    ApplyUpdates,
@@ -521,6 +523,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          Action::OpenPlugin(name) => open_plugin_page(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
+         #[cfg(target_os = "macos")]
+         Action::ChooseExternalBrowser => crate::external_browser::choose(),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::JoinServer => {
             if let Err(err) = phoenix_ui_desktop::open_url(SERVER_INVITE) {
@@ -2721,6 +2725,23 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
    }
 }
 
+#[cfg(target_os = "macos")]
+fn render_external_browser(b: &Builder) -> RawDiv {
+   let card = b.card(12.0, 16.0, 8.0, 0.20);
+   b.push_div(
+      card,
+      b.action_row(
+         "sunbird-external-browser",
+         "Open external links in",
+         "Choose a browser for web links opened by Discord.",
+         "Choose Browser",
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::ChooseExternalBrowser,
+      ),
+   )
+}
+
 fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    // Card 1: Discord & Developer controls
    let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
@@ -2765,6 +2786,11 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    );
    root = b.push_div(root, dev_card);
 
+   #[cfg(target_os = "macos")]
+   if phoenix_ui_desktop::browser::available() {
+      root = b.push_div(root, render_external_browser(b));
+   }
+
    // Card 2: how the launcher starts Sunbird (`launcher.conf`)
    let config = crate::config::load();
    let mut start_card = b.card(12.0, 16.0, 8.0, 0.20);
@@ -2789,25 +2815,7 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
          Action::ToggleAutoUpdate,
       ),
    );
-   let failed = crate::health::snapshot().feature_failures();
-   if !failed.is_empty() {
-      let names = failed
-         .iter()
-         .map(|patch| patch.name)
-         .collect::<Vec<_>>()
-         .join(", ");
-      start_card = b.push_div(start_card, b.divider());
-      start_card = b.push_div(
-         start_card,
-         b.text_block(
-            "Patch Health",
-            &format!(
-               "Some features did not hook on this Discord build and are off: {names}. The rest \
-                of Sunbird works."
-            ),
-         ),
-      );
-   }
+   let start_card = render_patch_health(b, start_card);
    root = b.push_div(root, start_card);
 
    // Card 3: Updates
@@ -2828,6 +2836,29 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    );
    upd_card = b.push_div(b.push_div(upd_card, b.divider()), server_row(b));
    b.push_div(root, upd_card)
+}
+
+fn render_patch_health(b: &Builder, mut card: RawDiv) -> RawDiv {
+   let failed = crate::health::snapshot().feature_failures();
+   if !failed.is_empty() {
+      let names = failed
+         .iter()
+         .map(|patch| patch.name)
+         .collect::<Vec<_>>()
+         .join(", ");
+      card = b.push_div(card, b.divider());
+      card = b.push_div(
+         card,
+         b.text_block(
+            "Patch Health",
+            &format!(
+               "Some features did not hook on this Discord build and are off: {names}. The rest \
+                of Sunbird works."
+            ),
+         ),
+      );
+   }
+   card
 }
 
 const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
