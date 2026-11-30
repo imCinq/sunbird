@@ -82,9 +82,7 @@ pub fn installed() -> Vec<Browser> {
    // SAFETY: the settings click runs on the main thread in its autorelease pool.
    unsafe {
       let workspace = send(class(c"NSWorkspace"), sel(c"sharedWorkspace"));
-      let handlers = sel(c"URLsForApplicationsToOpenURL:");
-      let http = send_id(workspace, handlers, ns_url("http://example.com"));
-      let https = send_id(workspace, handlers, ns_url("https://example.com"));
+      let (http, https) = web_handlers(workspace);
       let mut browsers = Vec::<Browser>::new();
       for index in 0..send_usize(https, sel(c"count")) {
          let url = send_index(https, sel(c"objectAtIndex:"), index);
@@ -109,6 +107,18 @@ pub fn installed() -> Vec<Browser> {
       }
       browsers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
       browsers
+   }
+}
+
+/// The workspace is live on the main queue inside an autorelease pool.
+unsafe fn web_handlers(workspace: Id) -> (Id, Id) {
+   // SAFETY: Workspace consumes each probe URL during the lookup.
+   unsafe {
+      let handlers = sel(c"URLsForApplicationsToOpenURL:");
+      (
+         send_id(workspace, handlers, ns_url("http://example.com")),
+         send_id(workspace, handlers, ns_url("https://example.com")),
+      )
    }
 }
 
@@ -215,6 +225,17 @@ fn open_in_browser(browser: &str, target: String) {
          ns_string(browser),
       );
       if app.is_null() {
+         open_default(workspace, url);
+         return;
+      }
+      // A saved choice can stop qualifying after an update or reinstall.
+      let (http, https) = web_handlers(workspace);
+      let contains = sel(c"containsObject:");
+      let bundle = send_id(class(c"NSBundle"), sel(c"bundleWithURL:"), app);
+      if !send_id_bool(http, contains, app)
+         || !send_id_bool(https, contains, app)
+         || !claims_html(bundle)
+      {
          open_default(workspace, url);
          return;
       }
