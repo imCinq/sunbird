@@ -17,10 +17,16 @@ use phoenix_ui_desktop::{
    toast,
 };
 
-use crate::modal::{
-   self,
-   ChoiceOption,
-   ModalSection,
+use crate::{
+   health::{
+      self,
+      Kind,
+   },
+   modal::{
+      self,
+      ChoiceOption,
+      ModalSection,
+   },
 };
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -29,13 +35,14 @@ pub fn init(home: &Path) {
    let path = PATH.get_or_init(|| home.join("external-browser"));
    match fs::read_to_string(path) {
       Ok(text) if !text.trim().is_empty() => {
-         browser::set_preferred(Some(text.trim().to_owned()));
+         if install_hook().is_ok() {
+            browser::set_preferred(Some(text.trim().to_owned()));
+         }
       },
       Ok(_) => {},
       Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
       Err(err) => log::warn!("external browser preference: {err}"),
    }
-   browser::install();
 }
 
 pub fn choose() {
@@ -78,10 +85,23 @@ pub fn choose() {
    );
 }
 
+fn install_hook() -> Result<(), &'static str> {
+   let result = browser::install();
+   health::record(
+      "external_browser",
+      Kind::Feature,
+      result.map_err(str::to_owned),
+   );
+   result
+}
+
 fn save(id: Option<String>) -> std::io::Result<()> {
    let path = PATH
       .get()
       .ok_or_else(|| std::io::Error::other("browser settings unavailable"))?;
+   if id.is_some() {
+      install_hook().map_err(std::io::Error::other)?;
+   }
    let tmp = path.with_extension("tmp");
    fs::write(&tmp, id.as_deref().unwrap_or_default()).and_then(|()| fs::rename(&tmp, path))?;
    browser::set_preferred(id);

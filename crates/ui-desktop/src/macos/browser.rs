@@ -40,7 +40,8 @@ unsafe extern "C" {
    fn method_setImplementation(method: Id, implementation: OpenUrl) -> Option<OpenUrl>;
 }
 
-static ORIGINAL: OnceLock<Option<OpenUrl>> = OnceLock::new();
+static INSTALL: Mutex<()> = Mutex::new(());
+static ORIGINAL: OnceLock<OpenUrl> = OnceLock::new();
 static PREFERRED: Mutex<Option<String>> = Mutex::new(None);
 
 pub struct Browser {
@@ -48,21 +49,33 @@ pub struct Browser {
    pub name: String,
 }
 
-pub fn install() {
-   ORIGINAL.get_or_init(|| {
+pub fn install() -> Result<(), &'static str> {
+   let _install = INSTALL.lock().unwrap_or_else(PoisonError::into_inner);
+   if ORIGINAL.get().is_none() {
       // SAFETY: NSWorkspace's openURL: has the OpenUrl ABI on macOS arm64.
-      unsafe {
+      let original = unsafe {
          let method = class_getInstanceMethod(class(c"NSWorkspace"), sel(c"openURL:"));
          if method.is_null() || method_getImplementation(method).is_none() {
-            return None;
+            return Err("NSWorkspace openURL: is unavailable");
          }
          method_setImplementation(method, open_url)
-      }
-   });
+            .ok_or("could not replace NSWorkspace openURL:")?
+      };
+      let _ = ORIGINAL.set(original);
+   }
+   Ok(())
 }
 
-pub fn available() -> bool {
-   ORIGINAL.get().is_some_and(Option::is_some)
+pub(crate) fn open_preferred(target: &str) -> bool {
+   if !web_url(target) {
+      return false;
+   }
+   let Some(browser) = preferred() else {
+      return false;
+   };
+   let target = target.to_owned();
+   on_main(move || open_in_browser(&browser, target));
+   true
 }
 
 pub fn preferred() -> Option<String> {
@@ -196,11 +209,7 @@ unsafe extern "C" fn open_url(workspace: Id, selector: Sel, url: Id) -> bool {
    }
    // SAFETY: the IMP is AppKit's previous implementation of this method.
    // Waiting also covers calls arriving while install is publishing the IMP.
-   unsafe {
-      ORIGINAL
-         .wait()
-         .is_some_and(|open| open(workspace, selector, url))
-   }
+   unsafe { ORIGINAL.wait()(workspace, selector, url) }
 }
 
 fn web_url(url: &str) -> bool {
@@ -280,8 +289,8 @@ unsafe fn ns_url(target: &str) -> Id {
 
 /// The workspace and URL must be live `AppKit` objects.
 unsafe fn open_default(workspace: Id, url: Id) {
-   if let Some(original) = ORIGINAL.wait() {
-      // SAFETY: Use the saved IMP directly so fallback does not re-enter the hook.
-      unsafe { original(workspace, sel(c"openURL:"), url) };
+   // SAFETY: Use the saved IMP directly so fallback does not re-enter the hook.
+   if !unsafe { ORIGINAL.wait()(workspace, sel(c"openURL:"), url) } {
+      log::warn!("external browser: the system handler could not open the link");
    }
 }

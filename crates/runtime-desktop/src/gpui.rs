@@ -2787,7 +2787,7 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = b.push_div(root, dev_card);
 
    #[cfg(target_os = "macos")]
-   if phoenix_ui_desktop::browser::available() {
+   if crate::modal::hooked() {
       root = b.push_div(root, render_external_browser(b));
    }
 

@@ -245,8 +245,6 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
          "launcher.conf exists but cannot be read, leaving build expiry as shipped"
       ),
    }
-   #[cfg(target_os = "macos")]
-   external_browser::init(home);
    settings::install(&image, &ix);
    critical(
       "gpui",
@@ -273,6 +271,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
+   #[cfg(target_os = "macos")]
+   if gpui::located() && settings::hooked() && modal::hooked() {
+      external_browser::init(home);
+   }
    feature("context_menu", || context_menu::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));

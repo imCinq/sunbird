@@ -1631,6 +1631,12 @@ pub fn open_choice_with(
                danger:   option.danger,
                primary:  false,
                on_press: Arc::new(move || {
+                  if !matches!(
+                     active_modal().active.as_ref(),
+                     Some(ActiveModal::Choice { choice: active, .. }) if Arc::ptr_eq(active, &picked)
+                  ) {
+                     return;
+                  }
                   if let Some(on_pick) = &on_pick {
                      on_pick(index);
                   }

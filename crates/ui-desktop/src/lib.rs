@@ -244,7 +244,7 @@ pub fn open_devtools() {
 }
 
 fn open_page(url: &str) {
-   if let Err(err) = open_url(url) {
+   if let Err(err) = open_url_with(url, Os::open) {
       log::warn!("desktop ui: could not open {url}: {err}");
    }
 }
@@ -264,15 +264,25 @@ pub fn pick_js_file() -> Option<(String, Vec<u8>)> {
    Some((name, bytes))
 }
 
-/// Opens `url` in the system's default browser / handler.
+/// Opens `url` using the browser preference on macOS, or the system handler.
 pub fn open_url(url: &str) -> Result<(), Error> {
+   open_url_with(url, |url| {
+      #[cfg(target_os = "macos")]
+      if browser::open_preferred(url) {
+         return Ok(());
+      }
+      Os::open(url)
+   })
+}
+
+fn open_url_with(url: &str, open: impl FnOnce(&str) -> Result<(), Error>) -> Result<(), Error> {
    if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
    {
       return Err(Error::Platform {
          message: format!("refusing to open non-web URL: {url}"),
       });
    }
-   Os::open(url)
+   open(url)
 }
 
 type InApp = Box<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
