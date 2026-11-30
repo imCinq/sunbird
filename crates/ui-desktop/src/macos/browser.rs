@@ -29,6 +29,7 @@ use super::{
    send_usize,
 };
 
+msg_send!(send_id_bool(arg: Id) -> bool);
 msg_send!(send_open(urls: Id, application: Id, config: Id, completion: *const c_void) -> ());
 
 type OpenUrl = unsafe extern "C" fn(Id, Sel, Id) -> bool;
@@ -75,22 +76,25 @@ pub fn set_preferred(id: Option<String>) {
    *PREFERRED.lock().unwrap_or_else(PoisonError::into_inner) = id;
 }
 
-/// Reads Launch Services' HTTPS handlers. Call on the `AppKit` main thread.
+/// Lists web handlers that also claim HTML. Call on the `AppKit` main thread.
 #[must_use]
 pub fn installed() -> Vec<Browser> {
    // SAFETY: the settings click runs on the main thread in its autorelease pool.
    unsafe {
       let workspace = send(class(c"NSWorkspace"), sel(c"sharedWorkspace"));
-      let probe = send_id(
-         class(c"NSURL"),
-         sel(c"URLWithString:"),
-         ns_string("https://example.com"),
-      );
-      let urls = send_id(workspace, sel(c"URLsForApplicationsToOpenURL:"), probe);
+      let handlers = sel(c"URLsForApplicationsToOpenURL:");
+      let http = send_id(workspace, handlers, ns_url("http://example.com"));
+      let https = send_id(workspace, handlers, ns_url("https://example.com"));
       let mut browsers = Vec::<Browser>::new();
-      for index in 0..send_usize(urls, sel(c"count")) {
-         let url = send_index(urls, sel(c"objectAtIndex:"), index);
+      for index in 0..send_usize(https, sel(c"count")) {
+         let url = send_index(https, sel(c"objectAtIndex:"), index);
+         if !send_id_bool(http, sel(c"containsObject:"), url) {
+            continue;
+         }
          let bundle = send_id(class(c"NSBundle"), sel(c"bundleWithURL:"), url);
+         if !claims_html(bundle) {
+            continue;
+         }
          let Some(id) = string(send(bundle, sel(c"bundleIdentifier"))) else {
             continue;
          };
@@ -105,6 +109,55 @@ pub fn installed() -> Vec<Browser> {
       }
       browsers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
       browsers
+   }
+}
+
+/// The bundle is a live `NSBundle` or nil and the caller has an autorelease
+/// pool.
+unsafe fn claims_html(bundle: Id) -> bool {
+   // SAFETY: Validate plist containers before sending array or dictionary methods.
+   unsafe {
+      let documents = send_id(
+         bundle,
+         sel(c"objectForInfoDictionaryKey:"),
+         ns_string("CFBundleDocumentTypes"),
+      );
+      let array = class(c"NSArray");
+      let kind = sel(c"isKindOfClass:");
+      if !send_id_bool(documents, kind, array) {
+         return false;
+      }
+      let dictionary = class(c"NSDictionary");
+      let key = sel(c"objectForKey:");
+      let rank_key = ns_string("LSHandlerRank");
+      let type_key = ns_string("LSItemContentTypes");
+      let extension_key = ns_string("CFBundleTypeExtensions");
+      let contains = sel(c"containsObject:");
+      let equal = sel(c"isEqual:");
+      let owner = ns_string("Owner");
+      let default = ns_string("Default");
+      let html_type = ns_string("public.html");
+      let html_extension = ns_string("html");
+      (0..send_usize(documents, sel(c"count"))).any(|index| {
+         let entry = send_index(documents, sel(c"objectAtIndex:"), index);
+         if !send_id_bool(entry, kind, dictionary) {
+            return false;
+         }
+         // Alternate HTML viewers include editors and link routers.
+         let rank = send_id(entry, key, rank_key);
+         if !rank.is_null()
+            && !send_id_bool(rank, equal, default)
+            && !send_id_bool(rank, equal, owner)
+         {
+            return false;
+         }
+         let types = send_id(entry, key, type_key);
+         if send_id_bool(types, kind, array) && send_id_bool(types, contains, html_type) {
+            return true;
+         }
+         let extensions = send_id(entry, key, extension_key);
+         send_id_bool(extensions, kind, array) && send_id_bool(extensions, contains, html_extension)
+      })
    }
 }
 
