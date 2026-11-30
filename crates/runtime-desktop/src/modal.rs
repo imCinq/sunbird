@@ -365,7 +365,7 @@ enum ActiveModal {
 /// The active modal copied out of the state lock for one render pass. A choose
 /// dialog draws as the page it is.
 enum Snapshot {
-   Page(PageModalSpec),
+   Page(PageModalSpec, bool),
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
 }
@@ -769,9 +769,8 @@ impl ModalState {
 
 fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
    match modal {
-      ActiveModal::Page { spec, .. } | ActiveModal::Choice { spec, .. } => {
-         Snapshot::Page(spec.clone())
-      },
+      ActiveModal::Page { spec, .. } => Snapshot::Page(spec.clone(), false),
+      ActiveModal::Choice { spec, .. } => Snapshot::Page(spec.clone(), true),
       ActiveModal::CodeEditor(ed) => {
          Snapshot::CodeEditor(CodeEditorModal {
             plugin:       ed.plugin.clone(),
@@ -1058,6 +1057,7 @@ pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> 
 enum ModalAction {
    Close,
    PageButton(Arc<dyn Fn() + Send + Sync>),
+   ChoiceButton(Arc<dyn Fn() + Send + Sync>),
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    SaveCode(String),
    CopyCode,
@@ -1441,6 +1441,7 @@ unsafe extern "C" fn modal_button_callback(
          ModalAction::PageButton(cb) => {
             std::thread::spawn(move || cb());
          },
+         ModalAction::ChoiceButton(cb) => cb(),
          ModalAction::Switch(_) => {},
          ModalAction::CopyCode => {
             if let Some(code) = read_code_field(app) {
@@ -1589,6 +1590,15 @@ pub fn open_choice(
    body: Option<ModalSection>,
    options: Vec<ChoiceOption>,
 ) -> Arc<Choice> {
+   open_choice_with(title, body, options, None)
+}
+
+pub fn open_choice_with(
+   title: String,
+   body: Option<ModalSection>,
+   options: Vec<ChoiceOption>,
+   on_pick: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+) -> Arc<Choice> {
    let choice = Arc::new(Choice::new());
    if ORIG_OVERLAY_RENDER.get().is_none() {
       choice.pick(-1);
@@ -1612,14 +1622,18 @@ pub fn open_choice(
    if !options.is_empty() {
       let buttons = options
          .into_iter()
+         .zip(std::iter::repeat(on_pick))
          .enumerate()
-         .map(|(index, option)| {
+         .map(|(index, (option, on_pick))| {
             let picked = Arc::clone(&choice);
             ModalButton {
                label:    option.label,
                danger:   option.danger,
                primary:  false,
                on_press: Arc::new(move || {
+                  if let Some(on_pick) = &on_pick {
+                     on_pick(index);
+                  }
                   finish_choice(&picked, i32::try_from(index).unwrap_or(-1));
                }),
             }
@@ -2982,6 +2996,7 @@ fn build_page_body(
    msym: &ModalSymbols,
    spec: &PageModalSpec,
    page: u64,
+   choice: bool,
    window: *mut c_void,
    app: *mut c_void,
 ) -> Option<RawDiv> {
@@ -3013,7 +3028,11 @@ fn build_page_body(
                      BtnVariant::Secondary
                   },
                   BtnSize::Small,
-                  ModalAction::PageButton(Arc::clone(&b.on_press)),
+                  if choice {
+                     ModalAction::ChoiceButton(Arc::clone(&b.on_press))
+                  } else {
+                     ModalAction::PageButton(Arc::clone(&b.on_press))
+                  },
                );
             }
             block = gpui::push_div(block, row);
@@ -3296,8 +3315,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       Option<RawDiv>,
       Vec<RawButton>,
    ) = match modal_snapshot {
-      Snapshot::Page(spec) => {
-         let body = build_page_body(msym, &spec, instance_id, window, app);
+      Snapshot::Page(spec, choice) => {
+         let body = build_page_body(msym, &spec, instance_id, choice, window, app);
          let mut footer = Vec::new();
          if let Some(close_btn) = make_modal_button(
             "sunbird-modal-close",

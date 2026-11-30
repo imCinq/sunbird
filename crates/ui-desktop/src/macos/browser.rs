@@ -1,25 +1,26 @@
 //! Routes Phoenix's `AppKit` web links to the chosen macOS browser.
 
 use std::{
-   ffi::CStr,
-   process::{
-      Command,
-      Stdio,
+   ffi::{
+      CStr,
+      c_void,
    },
    sync::{
       Mutex,
       OnceLock,
       PoisonError,
    },
-   thread,
 };
+
+use block2::RcBlock;
 
 use super::{
    Id,
    Sel,
    class,
    ns_string,
-   platform,
+   objc_msgSend,
+   on_main,
    sel,
    send,
    send_cstr,
@@ -27,7 +28,8 @@ use super::{
    send_index,
    send_usize,
 };
-use crate::Error;
+
+msg_send!(send_open(urls: Id, application: Id, config: Id, completion: *const c_void) -> ());
 
 type OpenUrl = unsafe extern "C" fn(Id, Sel, Id) -> bool;
 
@@ -124,9 +126,8 @@ unsafe extern "C" fn open_url(workspace: Id, selector: Sel, url: Id) -> bool {
       // SAFETY: AppKit passes an NSURL to openURL:. We copy its string before
       // handing the open off to the worker.
       let target = unsafe { string(send(url, sel(c"absoluteString"))) };
-      if let Some(target) = target.filter(|value| web_url(value))
-         && open_in_browser(browser, target).is_ok()
-      {
+      if let Some(target) = target.filter(|value| web_url(value)) {
+         on_main(move || open_in_browser(&browser, target));
          return true;
       }
    }
@@ -145,29 +146,68 @@ fn web_url(url: &str) -> bool {
    })
 }
 
-fn open_in_browser(browser: String, url: String) -> Result<(), Error> {
-   thread::Builder::new()
-      .name("sunbird-browser".to_owned())
-      .spawn(move || {
-         let mut open = Command::new("/usr/bin/open");
-         open
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-         if !open
-            .args(["-b", &browser, "--", &url])
-            .status()
-            .is_ok_and(|s| s.success())
-         {
-            let mut fallback = Command::new("/usr/bin/open");
-            let _ = fallback
-               .args(["--", &url])
-               .stdin(Stdio::null())
-               .stdout(Stdio::null())
-               .stderr(Stdio::null())
-               .status();
+/// Runs on the main queue, inside `AppKit`'s autorelease pool.
+fn open_in_browser(browser: &str, target: String) {
+   // SAFETY: The Objective-C objects are local to the main queue. AppKit
+   // copies its completion block before returning.
+   unsafe {
+      let workspace = send(class(c"NSWorkspace"), sel(c"sharedWorkspace"));
+      let url = ns_url(&target);
+      if url.is_null() {
+         return;
+      }
+      let app = send_id(
+         workspace,
+         sel(c"URLForApplicationWithBundleIdentifier:"),
+         ns_string(browser),
+      );
+      if app.is_null() {
+         open_default(workspace, url);
+         return;
+      }
+
+      let urls = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), url);
+      let config = send(
+         class(c"NSWorkspaceOpenConfiguration"),
+         sel(c"configuration"),
+      );
+      let completion = RcBlock::new(move |_: Id, error: Id| {
+         if !error.is_null() {
+            let target = target.clone();
+            on_main(move || {
+               fallback(&target);
+            });
          }
-      })
-      .map(|_| ())
-      .map_err(|err| platform(format!("could not start browser opener: {err}")))
+      });
+      send_open(
+         workspace,
+         sel(c"openURLs:withApplicationAtURL:configuration:completionHandler:"),
+         urls,
+         app,
+         config,
+         RcBlock::as_ptr(&completion).cast(),
+      );
+   }
+}
+
+fn fallback(target: &str) {
+   // SAFETY: The fallback runs on the main queue and creates its own NSURL.
+   unsafe {
+      let workspace = send(class(c"NSWorkspace"), sel(c"sharedWorkspace"));
+      open_default(workspace, ns_url(target));
+   }
+}
+
+/// Call on the main queue within an autorelease pool.
+unsafe fn ns_url(target: &str) -> Id {
+   // SAFETY: The string lives for the NSURL constructor call.
+   unsafe { send_id(class(c"NSURL"), sel(c"URLWithString:"), ns_string(target)) }
+}
+
+/// The workspace and URL must be live `AppKit` objects.
+unsafe fn open_default(workspace: Id, url: Id) {
+   if let Some(original) = ORIGINAL.wait() {
+      // SAFETY: Use the saved IMP directly so fallback does not re-enter the hook.
+      unsafe { original(workspace, sel(c"openURL:"), url) };
+   }
 }

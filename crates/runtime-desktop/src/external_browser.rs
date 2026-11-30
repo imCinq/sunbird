@@ -7,11 +7,9 @@ use std::{
       PathBuf,
    },
    sync::{
-      Mutex,
+      Arc,
       OnceLock,
-      PoisonError,
    },
-   time::Duration,
 };
 
 use phoenix_ui_desktop::{
@@ -26,7 +24,6 @@ use crate::modal::{
 };
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
-static SAVE: Mutex<()> = Mutex::new(());
 
 pub fn init(home: &Path) {
    let path = PATH.get_or_init(|| home.join("external-browser"));
@@ -63,31 +60,25 @@ pub fn choose() {
          }
       })
       .collect();
-   let dialog = modal::open_choice(
+   modal::open_choice_with(
       "Open external links in".to_owned(),
       Some(ModalSection::Text {
          title: None,
          text:  format!("Current browser: {label}"),
       }),
       options,
+      Some(Arc::new(move |index| {
+         if let Some((id, _)) = choices.get(index)
+            && let Err(err) = save(id.clone())
+         {
+            log::warn!("external browser preference: {err}");
+            toast("Could not save your external browser preference.");
+         }
+      })),
    );
-   std::thread::spawn(move || {
-      let Some(index) = dialog.wait(Duration::from_secs(300)) else {
-         modal::dismiss_choice(&dialog);
-         return;
-      };
-      if let Ok(index) = usize::try_from(index)
-         && let Some((id, _)) = choices.into_iter().nth(index)
-         && let Err(err) = save(id)
-      {
-         log::warn!("external browser preference: {err}");
-         toast("Could not save your external browser preference.");
-      }
-   });
 }
 
 fn save(id: Option<String>) -> std::io::Result<()> {
-   let _saving = SAVE.lock().unwrap_or_else(PoisonError::into_inner);
    let path = PATH
       .get()
       .ok_or_else(|| std::io::Error::other("browser settings unavailable"))?;
