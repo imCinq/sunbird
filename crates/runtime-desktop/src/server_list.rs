@@ -113,8 +113,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       log::warn!("server list: GPUI push primitives unavailable, no plugin buttons");
       return;
    }
-   let found = crate::located::get("rail::list", || rail::list(ix))
-      .and_then(|list| Ok((list, crate::located::get("rail::item", || rail::item(ix))?)));
+   let found = crate::located::RAIL_LIST
+      .get(ix)
+      .and_then(|list| Ok((list, crate::located::RAIL_ITEM.get(ix)?)));
    let (list, entries) = match found {
       Ok(found) => found,
       Err(err) => {
@@ -349,7 +350,9 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
       .name("sunbird-server-list".to_owned())
       .spawn(move || {
          while let Ok(id) = rx.recv() {
-            if let Some(engine) = phoenix_runtime::engine() {
+            if id & phoenix_runtime::wasm::OWNED != 0 {
+               phoenix_runtime::wasm_button_pressed(id);
+            } else if let Some(engine) = phoenix_runtime::engine() {
                js::ui::press_server_list_button(&engine, id);
             }
          }

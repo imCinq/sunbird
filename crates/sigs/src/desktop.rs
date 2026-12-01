@@ -295,6 +295,9 @@ pub mod layout {
    /// Bytes reserved for a `gpui::Svg`: its `Interactivity`, paths and
    /// transformation.
    pub const SVG_CAP: usize = 0x800;
+   /// Bytes reserved for a `gpui::Img`: its `Interactivity`, source and
+   /// image style.
+   pub const IMG_CAP: usize = 0x800;
    /// `gpui::AnyElement`, a boxed element and its vtable.
    pub const ANY_ELEMENT: usize = 0x20;
    /// `gpui::Entity<T>`: id, `Weak` and `TypeId`.
@@ -840,6 +843,7 @@ pub struct StyleOffsets {
    /// `Option<bool>`: a box scrolling one axis keeps the other axis's wheel
    /// for its parents. Builds from before it may not print.
    pub restrict_scroll: Option<usize>,
+   pub overflow_y:      usize,
    pub position:        usize,
    pub flex_wrap:       usize,
    pub display:         usize,
@@ -854,6 +858,7 @@ pub struct StyleOffsets {
    pub gap:             [usize; 2],
    pub size:            [usize; 2],
    pub min_size:        [usize; 2],
+   pub max_size:        [usize; 2],
 }
 
 /// `gpui::Div`: its size, `SmallVec<[AnyElement; 2]>` children, and boxed
@@ -962,6 +967,7 @@ fn style_offsets(image: &Image<'_>, bytes: usize) -> Found<StyleOffsets> {
 
 /// [`StyleOffsets`] from `StyleRefinement`'s fields by name, as either
 /// architecture's `Debug` reader returns them, checked against its size.
+#[expect(clippy::too_many_lines, reason = "one line per StyleRefinement field")]
 pub(crate) fn style_from_fields(
    fields: &HashMap<String, usize>,
    bytes: usize,
@@ -1000,6 +1006,7 @@ pub(crate) fn style_from_fields(
       border_color: get("border_color")?,
       overflow_x: get("overflow.x")?,
       restrict_scroll: fields.get("restrict_scroll_to_axis").copied(),
+      overflow_y: get("overflow.y")?,
       position: get("position")?,
       flex_wrap: get("flex_wrap")?,
       display: get("display")?,
@@ -1018,6 +1025,7 @@ pub(crate) fn style_from_fields(
       gap: axes("gap")?,
       size: axes("size")?,
       min_size: axes("min_size")?,
+      max_size: axes("max_size")?,
    };
    // The widest value the runtime writes into each field: `Option<Hsla>` is
    // 20 bytes, `Option<Background>` 0x48, a `SharedString` 24, a length 8.
@@ -1034,6 +1042,7 @@ pub(crate) fn style_from_fields(
       (style.border_color, 20),
       (style.overflow_x, 1),
       (style.restrict_scroll.unwrap_or_default(), 1),
+      (style.overflow_y, 1),
       (style.position, 1),
       (style.flex_wrap, 1),
       (style.display, 1),
@@ -1049,6 +1058,7 @@ pub(crate) fn style_from_fields(
       &style.gap,
       &style.size,
       &style.min_size,
+      &style.max_size,
    ]
    .into_iter()
    .flatten()
@@ -4135,26 +4145,33 @@ pub(crate) fn find_animation_frame(
    one("animation_frame", &candidates)
 }
 
+/// The functions that `call` or `jmp` to `target`, directly or through a slot
+/// holding it. Only displacements after those opcodes are read, so a memchr
+/// skips most of the code.
 fn x86_callers(image: &Image<'_>, target: usize) -> Vec<usize> {
-   let mut callers: Vec<usize> = image
-      .rip_refs(target..target + 1)
-      .into_iter()
-      .filter(|&(field, _)| {
-         field
-            .checked_sub(1)
-            .and_then(|op| image.read(op, 1))
-            .is_some_and(|b| matches!(b, [0xE8 | 0xE9]))
-      })
-      .filter_map(|(field, _)| Some(image.function_bounds(field)?.0))
-      .collect();
-   for slot in image.pointers_to(target) {
-      for (field, _) in image.rip_refs(slot..slot + 1) {
-         if field
-            .checked_sub(2)
-            .and_then(|op| image.read(op, 2))
-            .is_some_and(|b| matches!(b, [0xFF, 0x15 | 0x25]))
-            && let Some((func, _)) = image.function_bounds(field)
-         {
+   let slots = image.pointers_to(target);
+   let mut callers = Vec::new();
+   for segment in image.segments.iter().filter(|segment| segment.executable) {
+      let bytes = segment.bytes.as_ref();
+      for pos in memchr::memchr3_iter(0xE8, 0xE9, 0xFF, bytes) {
+         let indirect = bytes[pos] == 0xFF;
+         if indirect && !matches!(bytes.get(pos + 1), Some(0x15 | 0x25)) {
+            continue;
+         }
+         let field = pos + if indirect { 2 } else { 1 };
+         let Some(&[a, b, c, d]) = bytes.get(field..field + 4) else {
+            continue;
+         };
+         let rel = i32::from_le_bytes([a, b, c, d]) as isize;
+         let Some(to) = (segment.addr + field + 4).checked_add_signed(rel) else {
+            continue;
+         };
+         let hit = if indirect {
+            slots.contains(&to)
+         } else {
+            to == target
+         };
+         if hit && let Some((func, _)) = image.function_bounds(segment.addr + field) {
             callers.push(func);
          }
       }

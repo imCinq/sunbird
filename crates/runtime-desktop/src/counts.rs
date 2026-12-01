@@ -89,7 +89,7 @@ enum Returns {
 /// Hooks what draws and computes the counts from [`crate::prepare`], before
 /// Discord's threads run.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("counts::pending_counts", || counts::pending_counts(ix)) {
+   let found = match crate::located::PENDING_COUNTS.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("pending counts: {err}, the counts stay");

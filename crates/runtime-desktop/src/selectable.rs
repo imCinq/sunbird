@@ -37,9 +37,7 @@ static FOUND: OnceLock<Selectable> = OnceLock::new();
 static HANDLE: Mutex<Option<(u64, [usize; 2])>> = Mutex::new(None);
 
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("selectable::selectable", || {
-      phoenix_sigs::locate::selectable::selectable(ix)
-   });
+   let found = crate::located::SELECTABLE.get(ix);
    match found {
       Ok(found)
          if [found.text.size, found.scope.size, found.region_size]

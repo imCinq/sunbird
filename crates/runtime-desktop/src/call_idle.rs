@@ -52,7 +52,7 @@ pub fn install_dm(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 
 /// Hooks the guild AFK move and disconnect timers from [`crate::prepare`].
 pub fn install_guild_afk(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("call_idle::guild_afk", || call_idle::guild_afk(ix)) {
+   match crate::located::GUILD_AFK.get(ix) {
       Ok(found) => {
          // SAFETY: as in `install_dm`.
          unsafe {

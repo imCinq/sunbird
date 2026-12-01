@@ -205,6 +205,13 @@ pub enum Op {
       size:   u8,
       value:  u64,
    },
+   /// `test [base + offset], imm`, `size` bytes, a bit or bool tested in place.
+   TestMem {
+      base:   Reg,
+      offset: isize,
+      size:   u8,
+      value:  u64,
+   },
    /// An atomic access of `[base + offset]`: a `lock` prefix, an exclusive or
    /// acquire load or store, or a CAS.
    Atomic {
@@ -275,6 +282,18 @@ pub fn decode(image: &Image<'_>, isa: Isa, start: usize, end: usize) -> Vec<Step
    decode_head(image, isa, start, end, usize::MAX)
 }
 
+/// [`decode`] for the index, which keeps only references, so x86 steps skip
+/// the register writes that are most of a decode's cost.
+pub(crate) fn decode_refs(image: &Image<'_>, isa: Isa, start: usize, end: usize) -> Vec<Step> {
+   match isa {
+      #[cfg(desktop_locators)]
+      Isa::X86_64 { .. } => image
+         .read(start, end.saturating_sub(start))
+         .map_or_else(Vec::new, |code| x86(image, code, start, usize::MAX, false)),
+      _ => decode(image, isa, start, end),
+   }
+}
+
 /// Decodes at most `limit` instructions of `[start, end)`.
 pub fn decode_head(image: &Image<'_>, isa: Isa, start: usize, end: usize, limit: usize) -> Vec<Step> {
    let Some(code) = image.read(start, end.saturating_sub(start)) else {
@@ -282,7 +301,7 @@ pub fn decode_head(image: &Image<'_>, isa: Isa, start: usize, end: usize, limit:
    };
    let mut steps = match isa {
       #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => return x86(image, code, start, limit),
+      Isa::X86_64 { .. } => return x86(image, code, start, limit, true),
       Isa::Aarch64 => aarch64(&code[..code.len().min(limit.saturating_mul(4))], start),
       Isa::Thumb2 => crate::index::thumb::decode(image, code, start),
    };
@@ -298,13 +317,14 @@ pub fn decode_head(image: &Image<'_>, isa: Isa, start: usize, end: usize, limit:
    clippy::cast_sign_loss,
    reason = "one arm per instruction form, each value bounded by the encoding before the cast"
 )]
-fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
+fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize, registers: bool) -> Vec<Step> {
    use iced_x86::{
       Decoder,
       DecoderOptions,
       FlowControl,
       Instruction,
       InstructionInfoFactory,
+      InstructionInfoOptions,
       Mnemonic,
       OpAccess,
       OpKind,
@@ -321,7 +341,8 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
    let mut decoder = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
    let mut instruction = Instruction::default();
    let mut info = InstructionInfoFactory::new();
-   let mut steps = Vec::new();
+   // x86 instructions average about four bytes.
+   let mut steps = Vec::with_capacity(limit.min(code.len() / 4 + 1));
    // The immediate the previous instruction pushed: `push 1; pop rsi` is how
    // ELF builds load small constants.
    let mut pushed = None;
@@ -465,7 +486,7 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
                }
             })
          },
-         (_, Mnemonic::Cmp)
+         (_, Mnemonic::Cmp | Mnemonic::Test)
             if instruction.op0_kind() == OpKind::Memory
                && rip_target.is_none()
                && instruction.memory_index() == Register::None =>
@@ -480,12 +501,17 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
                   | OpKind::Immediate32to64
                   | OpKind::Immediate16,
                ) => {
-                  Op::CmpMem {
+                  let op = if instruction.mnemonic() == Mnemonic::Cmp {
+                     |base, offset, size, value| Op::CmpMem { base, offset, size, value }
+                  } else {
+                     |base, offset, size, value| Op::TestMem { base, offset, size, value }
+                  };
+                  op(
                      base,
-                     offset: instruction.memory_displacement64().cast_signed() as isize,
-                     size: size(mem_size),
-                     value: instruction.immediate(1),
-                  }
+                     instruction.memory_displacement64().cast_signed() as isize,
+                     size(mem_size),
+                     instruction.immediate(1),
+                  )
                },
                _ => Op::Other,
             }
@@ -531,22 +557,26 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
             })
          },
       };
-      let writes = info
-         .info(&instruction)
-         .used_registers()
-         .iter()
-         .filter(|used| {
-            matches!(
-               used.access(),
-               OpAccess::Write
-                  | OpAccess::CondWrite
-                  | OpAccess::ReadWrite
-                  | OpAccess::ReadCondWrite
-            )
-         })
-         .filter_map(|used| gpr(used.register()))
-         .filter(|&reg| reg != SP)
-         .fold(0, |writes, reg| writes | 1 << reg);
+      let writes = if registers {
+         info
+            .info_options(&instruction, InstructionInfoOptions::NO_MEMORY_USAGE)
+            .used_registers()
+            .iter()
+            .filter(|used| {
+               matches!(
+                  used.access(),
+                  OpAccess::Write
+                     | OpAccess::CondWrite
+                     | OpAccess::ReadWrite
+                     | OpAccess::ReadCondWrite
+               )
+            })
+            .filter_map(|used| gpr(used.register()))
+            .filter(|&reg| reg != SP)
+            .fold(0, |writes, reg| writes | 1 << reg)
+      } else {
+         0
+      };
       let moves_sp = instruction.op_count() == 2
          && instruction.op0_register() == Register::RSP
          && !matches!(instruction.op1_kind(), OpKind::Register | OpKind::Memory);

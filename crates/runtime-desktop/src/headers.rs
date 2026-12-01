@@ -195,7 +195,7 @@ type Located = (Symbols, Vec<usize>, desktop::Frame);
 
 /// Finds [`Located`]. Runs before any hook goes in.
 pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
-   let row = crate::located::get("message::message_row", || message::message_row(ix))?;
+   let row = crate::located::MESSAGE_ROW.get(ix)?;
    let body = crate::located::get("message::message_body", || {
       message::message_body(ix, row.func)
    })?;

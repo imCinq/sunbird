@@ -1,10 +1,7 @@
 use std::sync::OnceLock;
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::{
-   self,
-   SceneDraw,
-};
+use phoenix_sigs::locate::mana_theme::SceneDraw;
 
 use crate::gpui_theme::geometry::{
    QUAD_SIZE,
@@ -247,7 +244,7 @@ mod abi {
 
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("mana_theme::scene_draw", || mana_theme::scene_draw(ix)) {
+   let found = match crate::located::SCENE_DRAW.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop themes: radius hook disabled: {err}");

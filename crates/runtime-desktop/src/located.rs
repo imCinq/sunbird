@@ -8,8 +8,8 @@
 //! the new one on load, since ASLR picks a fresh base each start.
 
 use std::{
-   cell::OnceCell,
    fs,
+   num::NonZero,
    ops::Deref,
    path::{
       Path,
@@ -17,16 +17,100 @@ use std::{
    },
    sync::{
       Mutex,
+      OnceLock,
       PoisonError,
+      atomic::{
+         AtomicUsize,
+         Ordering,
+      },
    },
+   thread,
 };
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
    Found,
+   desktop::{
+      self,
+      DmRow,
+      Gpui,
+      GpuiLayout,
+      MessageContextMenu,
+      Modal,
+      TextFields,
+   },
    index::{
       Index,
       Isa,
+   },
+   locate::{
+      self,
+      build_expiry::{
+         self,
+         BuildExpiry,
+      },
+      call_idle::{
+         self,
+         GuildAfk,
+      },
+      channel::{
+         self,
+         ChannelSidebar,
+      },
+      chat::{
+         self,
+         PaneCommands,
+      },
+      commands::{
+         self,
+         Commands,
+      },
+      counts::{
+         self,
+         PendingCounts,
+      },
+      dismiss_stack::{
+         self,
+         DismissStack,
+      },
+      gpui,
+      mana_theme::{
+         self,
+         ManaTheme,
+         SceneDraw,
+      },
+      media_viewer::{
+         self,
+         AvatarViewer,
+      },
+      menu::{
+         self,
+         SubmenuLayout,
+      },
+      message::{
+         self,
+         MessageRow,
+      },
+      rail::{
+         self,
+         List,
+      },
+      selectable::{
+         self,
+         Selectable,
+      },
+      server_tooltip::{
+         self,
+         Tooltip,
+      },
+      stream::{
+         self,
+         StreamQuality,
+      },
+      views::{
+         self,
+         Views,
+      },
    },
 };
 use serde::{
@@ -45,15 +129,20 @@ const FILE: &str = "locators.json";
 /// runs: on a start with every result saved, never.
 pub struct LazyIndex<'img> {
    image: &'img Image<'img>,
-   index: OnceCell<Index<'img>>,
+   index: OnceLock<Index<'img>>,
 }
 
 impl<'img> LazyIndex<'img> {
    pub const fn new(image: &'img Image<'img>) -> Self {
       Self {
          image,
-         index: OnceCell::new(),
+         index: OnceLock::new(),
       }
+   }
+
+   /// The image, without building the index.
+   pub const fn image(&self) -> &'img Image<'img> {
+      self.image
    }
 
    /// [`phoenix_sigs::locate::hookable`], which on x86-64 reads only the
@@ -81,6 +170,175 @@ impl<'img> Deref for LazyIndex<'img> {
          index
       })
    }
+}
+
+/// A locator that its call sites and [`prefetch`] share, so both save one
+/// result under one name.
+pub struct Locator<T> {
+   name:   &'static str,
+   locate: fn(&LazyIndex<'_>) -> Found<T>,
+}
+
+impl<T: Serialize + DeserializeOwned> Locator<T> {
+   const fn new(name: &'static str, locate: fn(&LazyIndex<'_>) -> Found<T>) -> Self {
+      Self { name, locate }
+   }
+
+   /// [`get`] for this locator.
+   pub fn get(&self, ix: &LazyIndex<'_>) -> Found<T> {
+      get(self.name, || (self.locate)(ix))
+   }
+}
+
+/// A [`Locator`] of any result.
+trait Prefetch: Sync {
+   fn name(&self) -> &'static str;
+   fn run(&self, ix: &LazyIndex<'_>);
+}
+
+impl<T: Serialize + DeserializeOwned> Prefetch for Locator<T> {
+   fn name(&self) -> &'static str {
+      self.name
+   }
+
+   fn run(&self, ix: &LazyIndex<'_>) {
+      let _ = self.get(ix);
+   }
+}
+
+pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix| {
+   locate::access_gate(ix).map(|func| func.start)
+});
+pub static BUILD_EXPIRY: Locator<BuildExpiry> =
+   Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
+pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
+pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("desktop::gpui_layouts", |ix| {
+   desktop::gpui_layouts(ix.image(), &GPUI.get(ix)?)
+});
+pub static MODAL: Locator<Modal> = Locator::new("desktop::modal", |ix| {
+   let layout = GPUI_LAYOUTS.get(ix)?;
+   desktop::modal(ix.image(), GPUI.get(ix)?.div_into_any, &layout.div)
+});
+pub static TEXT_FIELDS: Locator<TextFields> = Locator::new("desktop::text_fields", |ix| {
+   desktop::text_fields(ix.image())
+});
+pub static ANIMATION_FRAME: Locator<usize> = Locator::new("desktop::animation_frame", |ix| {
+   desktop::animation_frame(ix.image())
+});
+pub static MESSAGE_CONTEXT_MENU: Locator<MessageContextMenu> =
+   Locator::new("desktop::message_context_menu", |ix| {
+      desktop::message_context_menu(ix.image())
+   });
+pub static DM_ROW: Locator<DmRow> =
+   Locator::new("desktop::dm_row", |ix| desktop::dm_row(ix.image()));
+#[cfg(target_os = "linux")]
+pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
+   Locator::new("locate::linux_primary_display", |ix| {
+      locate::linux_primary_display(ix)
+   });
+#[cfg(target_os = "linux")]
+pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
+   Locator::new("locate::wayland_frame", |ix| locate::wayland_frame(ix));
+pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
+pub static MANA_THEME: Locator<ManaTheme> =
+   Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
+pub static SCENE_DRAW: Locator<SceneDraw> =
+   Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
+pub static COMMANDS: Locator<Commands> =
+   Locator::new("commands::commands", |ix| commands::commands(ix));
+pub static GUILD_AFK: Locator<GuildAfk> =
+   Locator::new("call_idle::guild_afk", |ix| call_idle::guild_afk(ix));
+pub static VIEWS: Locator<Views> = Locator::new("views::views", |ix| views::views(ix));
+pub static PANE_COMMANDS: Locator<PaneCommands> =
+   Locator::new("chat::pane_commands", |ix| chat::pane_commands(ix));
+pub static AVATAR_VIEWER: Locator<AvatarViewer> =
+   Locator::new("media_viewer::avatar_viewer", |ix| {
+      media_viewer::avatar_viewer(ix)
+   });
+pub static PENDING_COUNTS: Locator<PendingCounts> =
+   Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
+pub static SELECTABLE: Locator<Selectable> =
+   Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
+pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
+pub static DISMISS_STACK: Locator<DismissStack> =
+   Locator::new("dismiss_stack::dismiss_stack", |ix| {
+      dismiss_stack::dismiss_stack(ix)
+   });
+pub static CHANNEL_SIDEBAR: Locator<ChannelSidebar> =
+   Locator::new("channel::channel_sidebar", |ix| {
+      channel::channel_sidebar(ix)
+   });
+pub static STREAM_QUALITY: Locator<StreamQuality> =
+   Locator::new("stream::stream_quality", |ix| stream::stream_quality(ix));
+pub static SERVER_TOOLTIP: Locator<Tooltip> =
+   Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
+pub static MESSAGE_ROW: Locator<MessageRow> =
+   Locator::new("message::message_row", |ix| message::message_row(ix));
+
+/// Runs the slowest locators this build has no saved result for on every
+/// core, before any hook changes the code they read, so their call sites find
+/// them saved. Run serially they took most of a 3.3 s cold start on Linux.
+/// The ones reading only the image follow the access gate, which builds the
+/// index, so they run while it builds.
+pub fn prefetch(ix: &LazyIndex<'_>) {
+   let locators: &[&dyn Prefetch] = &[
+      &ACCESS_GATE,
+      #[cfg(x86_desktop)]
+      &TEXT_FIELDS,
+      #[cfg(x86_desktop)]
+      &ANIMATION_FRAME,
+      #[cfg(x86_desktop)]
+      &MESSAGE_CONTEXT_MENU,
+      #[cfg(x86_desktop)]
+      &DM_ROW,
+      #[cfg(x86_desktop)]
+      &MODAL,
+      #[cfg(target_os = "linux")]
+      &PRIMARY_DISPLAY,
+      #[cfg(target_os = "linux")]
+      &WAYLAND_FRAME,
+      &SUBMENU,
+      &BUILD_EXPIRY,
+      &MANA_THEME,
+      &COMMANDS,
+      &GUILD_AFK,
+      &VIEWS,
+      &PANE_COMMANDS,
+      &SCENE_DRAW,
+      &AVATAR_VIEWER,
+      &PENDING_COUNTS,
+      &SELECTABLE,
+      &RAIL_ITEM,
+      &DISMISS_STACK,
+      &CHANNEL_SIDEBAR,
+      &STREAM_QUALITY,
+      &SERVER_TOOLTIP,
+      #[cfg(x86_desktop)]
+      &MESSAGE_ROW,
+   ];
+   let missing = cache().as_ref().map(|cache| {
+      locators
+         .iter()
+         .filter(|locator| !cache.saved.results.contains_key(locator.name()))
+         .collect::<Vec<_>>()
+   });
+   let Some(missing) = missing else {
+      return;
+   };
+   let next = AtomicUsize::new(0);
+   let workers = thread::available_parallelism()
+      .map_or(1, NonZero::get)
+      .min(missing.len());
+   thread::scope(|scope| {
+      for _ in 0..workers {
+         scope.spawn(|| {
+            while let Some(locator) = missing.get(next.fetch_add(1, Ordering::Relaxed)) {
+               locator.run(ix);
+            }
+         });
+      }
+   });
 }
 
 /// The saved results, as `locators.json` holds them.

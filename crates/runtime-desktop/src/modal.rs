@@ -32,6 +32,7 @@ use std::{
          AtomicUsize,
          Ordering,
       },
+      mpsc,
    },
    time::{
       Duration,
@@ -41,6 +42,13 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   Align,
+   ButtonStyle,
+   IconSpec,
+   PageEvent,
+   PageKind,
+   PageNode,
+   TextStyle,
    highlight::{
       self,
       JsonKind,
@@ -56,7 +64,6 @@ use phoenix_sigs::desktop::{
    ScaleFadeLayout,
    layout,
 };
-use phoenix_sigs::locate::dismiss_stack;
 
 use crate::{
    gpui::{
@@ -181,6 +188,12 @@ pub enum ModalSection {
       initial:     String,
       multiline:   bool,
       on_change:   Arc<dyn Fn(String) + Send + Sync>,
+   },
+   /// A wasm plugin's node tree, drawn as built, reporting to `on_event`.
+   Tree {
+      page:     u64,
+      root:     PageNode,
+      on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
    },
 }
 
@@ -938,6 +951,24 @@ struct PageFieldState {
 static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
    LazyLock::new(|| Mutex::new(HashMap::new()));
 
+type FieldEdit = (Arc<dyn Fn(String) + Send + Sync>, String);
+
+/// Runs page text box edits on one thread in the order the frames saw them.
+fn field_edits() -> &'static mpsc::Sender<FieldEdit> {
+   static WORKER: OnceLock<mpsc::Sender<FieldEdit>> = OnceLock::new();
+   WORKER.get_or_init(|| {
+      let (tx, rx) = mpsc::channel::<FieldEdit>();
+      let _ = std::thread::Builder::new()
+         .name("sunbird-field-edits".to_owned())
+         .spawn(move || {
+            while let Ok((on_change, text)) = rx.recv() {
+               on_change(text);
+            }
+         });
+      tx
+   })
+}
+
 /// Fills every page text box from its section's value again on its next
 /// frame, for a page that opens fresh.
 pub fn refill_page_fields() {
@@ -956,6 +987,7 @@ fn ensure_page_field(
    window: *mut c_void,
    id: &str,
    multiline: bool,
+   placeholder: &'static str,
 ) -> Option<RawEntity> {
    let existing = PAGE_FIELDS
       .lock()
@@ -966,7 +998,7 @@ fn ensure_page_field(
       return Some(entity);
    }
    // SAFETY: called from a GPUI callback with live `app` and `window`.
-   let entity = unsafe { new_field_entity(app, window, multiline, "") }?;
+   let entity = unsafe { new_field_entity(app, window, multiline, placeholder) }?;
    {
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
       fields.entry(id.to_owned()).or_insert(PageFieldState {
@@ -998,7 +1030,7 @@ pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
       else {
          continue;
       };
-      let Some(entity) = ensure_page_field(app, window, id, *multiline) else {
+      let Some(entity) = ensure_page_field(app, window, id, *multiline, "") else {
          continue;
       };
       // SAFETY: a GPUI callback on the main thread, outside any render, with
@@ -1195,9 +1227,7 @@ fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
 
 /// Locates mana's dismiss stack registration for [`register_dismiss`].
 pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("dismiss_stack::dismiss_stack", || {
-      dismiss_stack::dismiss_stack(ix)
-   });
+   let found = crate::located::DISMISS_STACK.get(ix);
    let found = match found {
       Ok(found) => found,
       Err(err) => {
@@ -1985,7 +2015,7 @@ fn install_mouse_down_fallback(image: &Image<'static>, div: &desktop::DivLayout)
 /// Locates Discord's native `Modal`, `Div::id`, `TextInput`/`TextArea`, and
 /// window root render, then hooks `WindowRoot::render`.
 #[expect(clippy::too_many_lines, reason = "one symbol table per located group")]
-pub fn install(image: &Image<'static>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let (Some(div_into_any), Some(gpui_layout)) = (gpui::div_into_any_addr(), gpui::layout()) else {
       log::warn!("desktop modal: GPUI builders unavailable, skipping");
       return;
@@ -1995,9 +2025,7 @@ pub fn install(image: &Image<'static>) {
       return;
    }
    let located = if crate::X86_CODE {
-      crate::located::get("desktop::modal", || {
-         desktop::modal(image, div_into_any, &gpui_layout.div)
-      })
+      crate::located::MODAL.get(ix)
    } else {
       phoenix_sigs::macos::modal(image, div_into_any, &gpui_layout.div)
    };
@@ -2043,7 +2071,7 @@ pub fn install(image: &Image<'static>) {
    let _ = MODAL_SYM.set(modal_sym);
 
    let tf = if crate::X86_CODE {
-      crate::located::get("desktop::text_fields", || desktop::text_fields(image))
+      crate::located::TEXT_FIELDS.get(ix)
    } else {
       phoenix_sigs::macos::text_fields(image)
    };
@@ -2118,7 +2146,7 @@ pub fn install(image: &Image<'static>) {
    };
    let _ = ORIG_OVERLAY_RENDER.set(orig);
    install_settings_layer(image);
-   install_transitions(image);
+   install_transitions(image, ix);
    crate::notices::enable();
    log::info!(
       "desktop modal: hooked Workspace::render_overlays @ {:#x} (push={:#x}) {:x?}",
@@ -2158,11 +2186,9 @@ fn install_settings_layer(image: &Image<'static>) {
    }
 }
 
-fn install_transitions(image: &Image<'static>) {
+fn install_transitions(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let anim = if crate::X86_CODE {
-      crate::located::get("desktop::animation_frame", || {
-         desktop::animation_frame(image)
-      })
+      crate::located::ANIMATION_FRAME.get(ix)
    } else {
       phoenix_sigs::macos::animation_frame(image)
    };
@@ -2732,6 +2758,14 @@ fn mono_div(mut any: RawAnyElement, argb: u32) -> Option<RawDiv> {
    Some(d)
 }
 
+/// A plugin's image from `url`, `width` by `height` pixels.
+fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
+   let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
+   let mut image = gpui::image_any(url, px(width), px(height))?;
+   let mut wrap = gpui::raw_div()?;
+   gpui::push_any(&mut wrap, &mut image).then_some(wrap)
+}
+
 /// `text` in `argb`, or without a color of its own when `None`, which takes
 /// the modal's, light or dark with Discord's theme.
 fn plain_text_div(text: &str, argb: Option<u32>, font_px: f32) -> Option<RawDiv> {
@@ -3113,23 +3147,248 @@ fn build_page_body(
             let field = PageFieldSpec {
                id,
                initial,
+               placeholder: "",
                multiline: *multiline,
                on_change,
             };
             let block = field_block(window, app, label, description.as_deref(), &field)?;
             body = gpui::push_div(body, block);
          },
+         ModalSection::Tree {
+            page,
+            root,
+            on_event,
+         } => {
+            let tree = Tree {
+               msym,
+               page: *page,
+               on_event,
+               window,
+               app,
+            };
+            if let Some(div) = tree.build(root) {
+               body = gpui::push_div(body, div);
+            }
+         },
       }
    }
    Some(body)
 }
 
+/// What drawing a wasm page's tree needs at every node.
+struct Tree<'a> {
+   msym:     &'a ModalSymbols,
+   page:     u64,
+   on_event: &'a Arc<dyn Fn(PageEvent) + Send + Sync>,
+   window:   *mut c_void,
+   app:      *mut c_void,
+}
+
+impl Tree<'_> {
+   fn id(&self, node: &PageNode) -> String {
+      format!("sunbird-tree-{}-{}", self.page, node.key)
+   }
+
+   fn children(&self, mut div: RawDiv, node: &PageNode) -> RawDiv {
+      for child in &node.children {
+         if let Some(drawn) = self.build(child) {
+            div = gpui::push_div(div, drawn);
+         }
+      }
+      div
+   }
+
+   fn build(&self, node: &PageNode) -> Option<RawDiv> {
+      match &node.kind {
+         PageKind::Row { gap, align, wrap } => {
+            let mut row = gpui::h_row(gap.px(), false)?;
+            gpui::style_div(&mut row, |s| {
+               s.set(s.at.align_items, align_items(*align));
+               s.set(s.at.flex_wrap, if *wrap { FLEX_WRAP } else { FLEX_NOWRAP });
+            });
+            Some(self.children(row, node))
+         },
+         PageKind::Column { gap, align } => {
+            let mut column = gpui::v_stack(gap.px())?;
+            gpui::style_div(&mut column, |s| {
+               s.length(s.at.size[0], W_FULL);
+               s.set(s.at.align_items, align_items(*align));
+            });
+            Some(self.children(column, node))
+         },
+         PageKind::Scroll {
+            max_height,
+            columns,
+         } => {
+            let mut scroll = gpui::v_stack(8.0)?;
+            gpui::style_div(&mut scroll, |s| {
+               s.length(s.at.size[0], W_FULL);
+               if let Some(height) = max_height {
+                  let height = f32::from(u16::try_from(*height).unwrap_or(u16::MAX));
+                  s.length(s.at.max_size[1], gpui_px(height));
+                  s.set(s.at.overflow_y, OVERFLOW_SCROLL);
+               }
+            });
+            if max_height.is_some() {
+               scroll = div_with_id(self.msym, scroll, &self.id(node));
+            }
+            if *columns <= 1 {
+               return Some(self.children(scroll, node));
+            }
+            for chunk in node.children.chunks(usize::from(*columns)) {
+               let mut row = gpui::h_row(8.0, false)?;
+               for child in chunk {
+                  if let Some(drawn) = self.build(child) {
+                     row = gpui::push_div(row, drawn);
+                  }
+               }
+               scroll = gpui::push_div(scroll, row);
+            }
+            Some(scroll)
+         },
+         PageKind::Text { text, style, color } => self.text(node, text, *style, *color),
+         PageKind::Button {
+            label,
+            style,
+            active,
+            disabled,
+            ..
+         } => self.button(node, label, *style, *active, *disabled),
+         PageKind::Input {
+            text,
+            placeholder,
+            multiline,
+            ..
+         } => self.input(node, text, placeholder, *multiline),
+         PageKind::Toggle { label, on } => {
+            let on_event = Arc::clone(self.on_event);
+            let key = node.key;
+            let action = register_modal_action(ModalAction::Switch(Arc::new(move |on| {
+               on_event(PageEvent::Toggled(key, on));
+            })));
+            gpui::build_raw_switch(
+               &self.id(node),
+               label,
+               None,
+               *on,
+               &raw const MODAL_SWITCH_VTBL,
+               action,
+            )
+         },
+         PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
+            let path = crate::icons::path(icon)?;
+            let mut icon = gpui::svg_any(path, gpui_px(20.0), argb_to_hsla(col_muted()))?;
+            let mut wrap = gpui::raw_div()?;
+            gpui::push_any(&mut wrap, &mut icon).then_some(wrap)
+         },
+         PageKind::Divider => {
+            let mut line = gpui::raw_div()?;
+            let pal = crate::mana_theme::sunbird_palette();
+            gpui::style_div(&mut line, |s| {
+               s.length(s.at.size[0], W_FULL);
+               s.length(s.at.size[1], gpui_px(1.0));
+               s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_code, Some(1.0)));
+            });
+            Some(line)
+         },
+         PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20, 20),
+         PageKind::Image { url, width, height } => image_div(url, *width, *height),
+      }
+   }
+
+   fn button(
+      &self,
+      node: &PageNode,
+      label: &str,
+      style: ButtonStyle,
+      active: bool,
+      disabled: bool,
+   ) -> Option<RawDiv> {
+      let variant = match style {
+         ButtonStyle::Danger => BtnVariant::Critical,
+         ButtonStyle::Primary => BtnVariant::Primary,
+         _ if active => BtnVariant::Primary,
+         _ => BtnVariant::Secondary,
+      };
+      let key = node.key;
+      let on_event = Arc::clone(self.on_event);
+      let action = ModalAction::PageButton(Arc::new(move || {
+         if !disabled {
+            on_event(PageEvent::Pressed(key));
+         }
+      }));
+      let wrap = gpui::raw_div()?;
+      Some(push_modal_button(wrap, &self.id(node), label, variant, BtnSize::Small, action))
+   }
+
+   fn input(
+      &self,
+      node: &PageNode,
+      text: &str,
+      placeholder: &str,
+      multiline: bool,
+   ) -> Option<RawDiv> {
+      let on_event = Arc::clone(self.on_event);
+      let key = node.key;
+      let on_change: Arc<dyn Fn(String) + Send + Sync> =
+         Arc::new(move |text| on_event(PageEvent::Typed(key, text)));
+      let id = self.id(node);
+      let field = PageFieldSpec {
+         id: &id,
+         initial: text,
+         // A GPUI field keeps its placeholder as a static `SharedString`.
+         placeholder: gpui::intern_str(placeholder),
+         multiline,
+         on_change: &on_change,
+      };
+      // SAFETY: called while the overlay renders on the GPUI main thread,
+      // with that frame's live `window` and `app`.
+      let mut element = unsafe { page_field(self.window, self.app, &field) }?;
+      let mut wrap = gpui::raw_div()?;
+      gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+      gpui::push_any(&mut wrap, &mut element).then_some(wrap)
+   }
+
+   fn text(
+      &self,
+      node: &PageNode,
+      text: &str,
+      style: TextStyle,
+      color: Option<u32>,
+   ) -> Option<RawDiv> {
+      let argb = color.map(|rgb| 0xFF00_0000 | rgb);
+      let (font_px, argb) = match style {
+         TextStyle::Code => return build_code_box(self.msym, &self.id(node), text, true, false),
+         TextStyle::Heading => (17.0, argb),
+         TextStyle::Label => (12.0, argb.or_else(|| Some(col_muted()))),
+         TextStyle::Muted => (13.5, argb.or_else(|| Some(col_muted()))),
+         TextStyle::Body => (13.5, argb),
+      };
+      let mut block = gpui::v_stack(2.0)?;
+      for line in text.lines() {
+         block = gpui::push_div(block, plain_text_div(line, argb, font_px)?);
+      }
+      Some(block)
+   }
+}
+
+/// GPUI's `AlignItems`, as `StyleRefinement` stores it.
+const fn align_items(align: Align) -> u8 {
+   match align {
+      Align::Start => 2,
+      Align::End => 3,
+      Align::Center => ALIGN_CENTER,
+      Align::Stretch => 6,
+   }
+}
+
 /// What [`page_field`] draws and reports to.
 struct PageFieldSpec<'a> {
-   id:        &'a str,
-   initial:   &'a str,
-   multiline: bool,
-   on_change: &'a Arc<dyn Fn(String) + Send + Sync>,
+   id:          &'a str,
+   initial:     &'a str,
+   placeholder: &'static str,
+   multiline:   bool,
+   on_change:   &'a Arc<dyn Fn(String) + Send + Sync>,
 }
 
 /// A [`ModalSection::Field`]: its label, description, and text box.
@@ -3172,12 +3431,13 @@ unsafe fn page_field(
    let PageFieldSpec {
       id,
       initial,
+      placeholder,
       multiline,
       on_change,
    } = *spec;
    let tf = FIELD_SYM.get()?;
 
-   ensure_page_field(app, window, id, multiline)?;
+   ensure_page_field(app, window, id, multiline, placeholder)?;
 
    let (entity, refill) = {
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3250,8 +3510,7 @@ unsafe fn page_field(
    };
 
    if changed {
-      let on_change = Arc::clone(on_change);
-      std::thread::spawn(move || on_change(text));
+      let _ = field_edits().send((Arc::clone(on_change), text));
    }
 
    // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI app,

@@ -105,6 +105,23 @@ case ${machine:-$(uname -m)} in
       ;;
 esac
 
+# NixOS has no /usr/lib for the AppImage's libraries (libxkbcommon and the
+# rest), so it only starts inside appimage-run's FHS environment. A wrapper
+# script already sets that up, and appimage-run refuses anything without the
+# AppImage magic ("AI" and a type at byte 8).
+runner=
+appimage_type=$(od -An -c -j8 -N3 "$discord" 2>/dev/null | tr -d ' ')
+if { [ -e /etc/NIXOS ] || grep -qx 'ID=nixos' /etc/os-release 2>/dev/null; } &&
+   { [ "$appimage_type" = 'AI002' ] || [ "$appimage_type" = 'AI001' ]; }; then
+   runner=$(command -v appimage-run 2>/dev/null || true)
+   if [ -z "$runner" ]; then
+      echo "On NixOS, Discord Phoenix's AppImage needs appimage-run. Add pkgs.appimage-run" >&2
+      echo "to your packages (or enable programs.appimage), then run this again." >&2
+      exit 1
+   fi
+   echo "Running it through $runner"
+fi
+
 # Single-quotes a value for the generated launcher.
 q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
 
@@ -164,12 +181,15 @@ done
 # A second Discord hands off to the running one and exits, so one running
 # without Sunbird is restarted with it.
 pids= sunbird=
-for p in /proc/[0-9]*; do
-   if [ "\$(readlink "\$p/exe" 2>/dev/null)" = "\$discord" ] ||
-      tr '\\0' '\\n' <"\$p/environ" 2>/dev/null | grep -qxF "APPIMAGE=\$discord"; then
-      pids="\$pids \${p#/proc/}"
-      grep -q libphoenix "\$p/maps" 2>/dev/null && sunbird=1
-   fi
+# Forking readlink, tr, and grep per process took seconds on a busy desktop.
+# awk reads each exe target literally from the first " -> ".
+exes=\$(QUOTING_STYLE=literal ls -l /proc/[0-9]*/exe 2>/dev/null | D=" -> \$discord" awk '
+   substr(\$0, index(\$0, " -> ")) == ENVIRON["D"] {
+      match(\$0, /\\/proc\\/[0-9]+\\/exe/); print substr(\$0, RSTART, RLENGTH - 4) }')
+envs=\$(grep -lxzF "APPIMAGE=\$discord" /proc/[0-9]*/environ 2>/dev/null | sed 's|/environ\$||')
+for p in \$(printf '%s\\n' \$exes \$envs | sort -u); do
+   pids="\$pids \${p#/proc/}"
+   grep -q libphoenix "\$p/maps" 2>/dev/null && sunbird=1
 done
 if [ -n "\$pids" ] && [ -z "\$sunbird" ]; then
    kill \$pids 2>/dev/null
@@ -182,8 +202,12 @@ if [ -n "\$pids" ] && [ -z "\$sunbird" ]; then
 fi
 [ -f "\$home/libphoenix.so" ] &&
    export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
-exec "\$discord" "\$@"
 EOF
+if [ -n "$runner" ]; then
+   echo "exec $(q "$runner") \"\$discord\" \"\$@\"" >>"$home/sunbird.new"
+else
+   echo 'exec "$discord" "$@"' >>"$home/sunbird.new"
+fi
 chmod +x "$home/sunbird.new"
 mv -f "$home/sunbird.new" "$home/sunbird"
 # The launcher compares this with the site's installer to know when to
@@ -203,7 +227,8 @@ Type=Application
 Name=Sunbird
 Comment=Discord with Sunbird
 Exec="$home/sunbird"$exec_args %U
-Icon=discord
+Icon=com.discord.libdiscord
+StartupWMClass=com.discord.libdiscord
 Terminal=false
 Categories=Network;InstantMessaging;
 MimeType=x-scheme-handler/discord;
@@ -215,7 +240,7 @@ Type=Application
 Name=Sunbird (access gate only)
 Comment=Discord past the access gate, without plugins
 Exec="$home/sunbird" --no-runtime %U
-Icon=discord
+Icon=com.discord.libdiscord
 Terminal=false
 Categories=Network;InstantMessaging;
 EOF

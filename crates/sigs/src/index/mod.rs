@@ -269,7 +269,7 @@ impl<'img> Index<'img> {
       for (part_calls, part_addrs) in across(functions, |part| {
          let (mut calls, mut addrs) = (Vec::new(), Vec::new());
          for &(start, end) in part {
-            for step in op::decode(self.image, self.isa, start, end) {
+            for step in op::decode_refs(self.image, self.isa, start, end) {
                match step.op {
                   Op::Call(target) => calls.extend(pack(step.at, target)),
                   Op::Jump(target) if !(start..end).contains(&target) => {

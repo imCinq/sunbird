@@ -570,9 +570,7 @@ mod linux {
    }
 
    fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let found = crate::located::get("locate::linux_primary_display", || {
-         phoenix_sigs::locate::linux_primary_display(ix)
-      });
+      let found = crate::located::PRIMARY_DISPLAY.get(ix);
       let found = match found {
          Ok(found) => found,
          Err(err) => {
@@ -624,9 +622,7 @@ mod linux {
          allow_avdec_h264(image, ix);
          offer_system_frames();
          install_primary_display(image, ix);
-         let found = crate::located::get("locate::wayland_frame", || {
-            phoenix_sigs::locate::wayland_frame(ix)
-         });
+         let found = crate::located::WAYLAND_FRAME.get(ix);
          let found = match found {
             Ok(found) => found,
             Err(err) => {
