@@ -6,10 +6,7 @@ use iced_x86::Mnemonic;
 
 use crate::{
    Found,
-   desktop::{
-      Frame,
-      layout,
-   },
+   layout,
    index::{
       Func,
       Index,
@@ -23,6 +20,11 @@ use crate::{
          self,
          Val,
       },
+   },
+   locate::{
+      Frame,
+      rows,
+      selectable::holders,
    },
    one,
 };
@@ -38,7 +40,8 @@ const TOOLBAR_MEMBERS_ID: &[u8] = b"tb-members";
 /// take. The getter's third caller, which saves the width, takes 160 or more.
 const SMALL: usize = 0x60;
 /// How far past the call answering whether an overlay covers the workspace
-/// `Workspace::render` loads the resize handle's id.
+/// `Workspace::render` loads the resize handle's id, or calls the helper that
+/// does.
 const HANDLE_REACH: usize = 0x400;
 
 /// What collapses the channel sidebar.
@@ -51,19 +54,23 @@ const HANDLE_REACH: usize = 0x400;
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChannelSidebar {
    /// `f32 width(&RootModel, &App)`.
-   pub width:       usize,
+   pub width:        usize,
    /// `f32 column(&RootModel, &App)`.
-   pub column:      usize,
+   pub column:       usize,
    /// `call width` in `column`, for x86 builds whose `column` opens with a
    /// `call [rip + slot]` sunhook can't move.
-   pub column_site: usize,
+   pub column_site:  usize,
    /// `publish(&RootModel, target, &App)`.
-   pub publish:     usize,
+   pub publish:      usize,
    /// `f32 rail()`, the server rail's width.
-   pub rail:        usize,
+   pub rail:         usize,
    /// `bool covered(&RootModel, ..)`, whose `true` leaves out the resize
-   /// handle in `Workspace::render`, its only caller.
-   pub covered:     usize,
+   /// handle in `Workspace::render`.
+   pub covered:      usize,
+   /// `call covered` in `Workspace::render`. Build 2383 also calls `covered`
+   /// from a helper that leaves the sidebar out of a position it computes, so
+   /// x86 hooks this one call to leave that helper alone.
+   pub covered_site: usize,
 }
 
 /// Finds [`ChannelSidebar`] from `SidebarResize`'s type name.
@@ -129,13 +136,15 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
    if ix.func(rail)?.size() > SMALL {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
+   let (covered, covered_site) = covered(ix, publish.start)?;
    Ok(ChannelSidebar {
       width: width.start,
       column: column.start,
       column_site,
       publish: publish.start,
       rail,
-      covered: covered(ix, publish.start)?,
+      covered,
+      covered_site,
    })
 }
 
@@ -168,12 +177,22 @@ fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, arg: Reg) -> bool
 }
 
 /// The call after `publish`'s in `Workspace::render`, the function loading the
-/// resize handle's id soon after.
-fn covered(ix: &Index<'_>, publish: usize) -> Found<usize> {
-   let (load, id) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
-   let render = ix
+/// resize handle's id soon after (build 2383 moved the load into a
+/// `sidebar_resize` helper that `Workspace::render` alone calls there), and
+/// its site.
+fn covered(ix: &Index<'_>, publish: usize) -> Found<(usize, usize)> {
+   let (mut load, id) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
+   let mut render = ix
       .function(load)
       .ok_or_else(|| format!("the sidebar handle id load at {load:#x} is in no function"))?;
+   if !render.calls().contains(&publish)
+      && let [site] = ix.call_sites(render.start)[..]
+   {
+      load = site;
+      render = ix
+         .function(site)
+         .ok_or_else(|| format!("the sidebar handle helper's call {site:#x} is in no function"))?;
+   }
    let steps = render.steps();
    let calls = steps
       .iter()
@@ -196,14 +215,16 @@ fn covered(ix: &Index<'_>, publish: usize) -> Found<usize> {
          "the sidebar handle id {id:#x} loads at {load:#x}, not just past {site:#x}"
       ));
    }
+   // Only x86 hooks the call itself; elsewhere hooking `covered` must reach
+   // nothing but the handle.
    let callers = ix.func(covered)?.callers();
-   if callers.len() != 1 {
+   if !matches!(ix.isa, Isa::X86_64 { .. }) && callers.len() != 1 {
       return Err(format!(
          "the sidebar handle gate {covered:#x} has {} callers",
          callers.len()
       ));
    }
-   Ok(covered)
+   Ok((covered, site))
 }
 
 /// The channel header toolbar's member list button, which plugin header
@@ -333,7 +354,7 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
 fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
    let button = ix.isa.slot_arg(0)?;
    let steps = ix.func(setter).ok()?.flat_steps();
-   let held = holders(ix, &steps, button);
+   let held = holders(ix.isa, &steps, button);
    let mut words = Vec::new();
    let mut vtables = Vec::new();
    flow::walk(ix.isa, &steps, |index, step, regs| {
@@ -382,7 +403,7 @@ fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usize)> {
 /// The sizes `steps` copy from what `src` held on entry, through a call taking
 /// `(dst, src, len)` or x86's `rep movs`, each once.
 fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
-   let held = holders(ix, steps, src);
+   let held = holders(ix.isa, steps, src);
    let (Some(from), Some(len)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
       return Vec::new();
    };
@@ -406,20 +427,6 @@ fn copies_from(ix: &Index<'_>, steps: &[Step], src: Reg) -> Vec<usize> {
    sizes.sort_unstable();
    sizes.dedup();
    sizes
-}
-
-/// Which registers hold what `entry` held on entry, a bit each, before every
-/// step.
-fn holders(ix: &Index<'_>, steps: &[Step], entry: Reg) -> Vec<u32> {
-   let mut held = Vec::with_capacity(steps.len());
-   flow::follow(ix.isa, steps, entry, |_, holds| {
-      held.push(
-         (0..32)
-            .filter(|&reg| holds(reg))
-            .fold(0, |mask, reg| mask | 1 << reg),
-      );
-   });
-   held
 }
 
 /// The calls in `func`'s flattened steps, with their indices.
@@ -572,12 +579,7 @@ pub fn channel_row(ix: &Index<'_>) -> Found<ChannelRow> {
       .ok_or("the channel id is not loaded from the frame")?;
    let (call_at, label) = label_call(ix, &steps, stored_at, (loaded_at, channel))?;
    let call = steps[call_at];
-   let hookable = match ix.image.read(call.at, 2) {
-      Some([0xE8, _]) => call.len == 5,
-      Some([0xFF, 0x15]) => call.len == 6,
-      _ => false,
-   };
-   if !hookable {
+   if !rows::hookable(ix, &call) {
       return Err(format!("the label call at {:#x} cannot be hooked", call.at));
    }
    Ok(ChannelRow {
@@ -639,11 +641,18 @@ fn label_call(
       .collect::<Vec<_>>();
    let (call_at, label) = one("channel row label setter call", &setters)?;
    if call_at < stored_at {
-      return Err(format!("the label is set at {:#x}, before the name", steps[call_at].at));
+      return Err(format!(
+         "the label is set at {:#x}, before the name",
+         steps[call_at].at
+      ));
    }
    let call = steps[call_at];
    let args = (0..3)
-      .map(|arg| ix.isa.arg(arg).and_then(|reg| frame_arg(ix, steps, call_at, reg)))
+      .map(|arg| {
+         ix.isa
+            .arg(arg)
+            .and_then(|reg| frame_arg(ix, steps, call_at, reg))
+      })
       .collect::<Option<Vec<_>>>()
       .ok_or_else(|| format!("the label call at {:#x} passes no frame slots", call.at))?;
    // The name element is built by the first call after its id, into the slot
@@ -652,7 +661,10 @@ fn label_call(
       .find(|&at| flow::calls(&steps[at]))
       .and_then(|at| frame_arg(ix, steps, at, ix.isa.arg(0)?));
    if built != Some(args[2]) {
-      return Err(format!("the label call at {:#x} is not handed the name", call.at));
+      return Err(format!(
+         "the label call at {:#x} is not handed the name",
+         call.at
+      ));
    }
    if let Some(step) = steps[loaded_at + 1..call_at]
       .iter()
@@ -803,7 +815,7 @@ fn returns_sret(ix: &Index<'_>, steps: &[Step]) -> bool {
    let Op::Move { src: kept, .. } = steps[returned].op else {
       return false;
    };
-   setter_of(ix, steps, returned, kept).is_some_and(|saved| {
-      matches!(steps[saved].op, Op::Move { dst, src } if dst == kept && src == sret)
-   })
+   setter_of(ix, steps, returned, kept).is_some_and(
+      |saved| matches!(steps[saved].op, Op::Move { dst, src } if dst == kept && src == sret),
+   )
 }

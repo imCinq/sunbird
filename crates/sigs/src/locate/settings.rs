@@ -8,13 +8,18 @@ use crate::{
    index::{
       Func,
       Index,
-      Isa,
       Native,
       Op,
       Reg,
       Step,
+      Value,
+      flow::{
+         self,
+         Val,
+      },
    },
    one,
+   only,
 };
 
 /// Page 24's sidebar name `Phoenix` and its id, both relabeled in place.
@@ -55,9 +60,7 @@ pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
          }
       }
    }
-   found.sort_unstable();
-   found.dedup();
-   let (name, id, suffix, func) = one("settings label loader", &found)?;
+   let (name, id, suffix, func) = only(found, "settings label loader")?;
    Ok(SettingsLabel {
       name,
       id,
@@ -78,6 +81,12 @@ impl VisibilityGuard {
    #[must_use]
    pub const fn imm8(&self) -> usize {
       self.cmp + self.len as usize - 1
+   }
+
+   /// `cmp wN, #0xe`, written over the arm64 guard's `cmp wN, #0xf`.
+   #[must_use]
+   pub const fn lowered(cmp: u32) -> u32 {
+      (cmp & !(0xFFF << 10)) | (0xE << 10)
    }
 }
 
@@ -169,12 +178,7 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    let func = ix.literal(b"account-loading").one("account-loading load")?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
-   let this = match ix.isa {
-      #[cfg(desktop_locators)]
-      Isa::X86_64 { .. } => ix.isa.arg(1),
-      Isa::Aarch64 | Isa::Thumb2 => ix.isa.arg(0),
-   }
-   .ok_or("no self register")?;
+   let this = ix.isa.slot_arg(0).ok_or("no self register")?;
    let mut copies = vec![this];
    let page_offset = func
       .steps()
@@ -183,7 +187,14 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
       .find_map(|step| {
          match step.op {
             Op::Move { dst, src } if copies.contains(&src) => copies.push(dst),
+            // Build 2383 compares the byte in place.
             Op::Load {
+               base,
+               offset,
+               size: 1,
+               ..
+            }
+            | Op::CmpMem {
                base,
                offset,
                size: 1,
@@ -232,6 +243,106 @@ pub struct SidebarRows {
    pub click_offset:  usize,
    /// Mana's gear icon, Sunbird's.
    pub gear:          u16,
+}
+
+/// Native category constructor, Experience descriptor, and separator tag.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SidebarGroup {
+   pub heading:   usize,
+   pub after:     usize,
+   pub kind:      usize,
+   pub separator: u32,
+   pub icons:     [u16; 4],
+}
+
+pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
+   let sidebar = ix.func(rows.sidebar)?;
+   // arm64 pushes the separator through an outlined stub that sets up the
+   // push's arguments.
+   let steps = sidebar.flat_steps();
+   let (at, last) = category_descriptor(&steps, ix, b"USER_SETTINGS_UTILITY_SECTION")?;
+   let (_, first) = category_descriptor(&steps, ix, b"USER_SETTINGS_USER_SECTION")?;
+   if last.checked_sub(first).is_none_or(|span| span > 4096) {
+      return Err("sidebar category table bounds not found".into());
+   }
+   let (after, kind) = (first..last)
+      .step_by(8)
+      .find_map(|addr| {
+         category_kind(ix, addr, b"USER_SETTINGS_EXPERIENCE_SECTION").map(|kind| (addr, kind))
+      })
+      .ok_or("sidebar Experience category not found")?;
+   let heading = steps[at + 1..]
+      .iter()
+      .take(8)
+      .find_map(|step| {
+         match step.op {
+            Op::Call(target) => sidebar.through_outlined(target),
+            _ => None,
+         }
+      })
+      .ok_or("sidebar category constructor not found")?;
+
+   let entry_arg = ix.isa.arg(1).ok_or("sidebar push has no entry argument")?;
+   let mut stores = HashMap::new();
+   let mut separator = None;
+   flow::walk(ix.isa, &steps[..at], |_, step, regs| {
+      match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size: 4,
+         } => {
+            if let Val::Stack(base) = regs[usize::from(base)] {
+               stores.insert(base + offset, flow::imm_of(value, regs));
+            }
+         },
+         Op::Call(target) if sidebar.through_outlined(target) == Some(rows.push) => {
+            separator = match regs[usize::from(entry_arg)] {
+               Val::Stack(slot) => stores.get(&slot).copied().flatten(),
+               _ => None,
+            };
+         },
+         _ => {},
+      }
+   });
+   let separator = separator
+      .filter(|value| *value < 32)
+      .and_then(|value| u32::try_from(value).ok())
+      .ok_or("sidebar category separator not found")?;
+   Ok(SidebarGroup {
+      heading,
+      after,
+      kind,
+      separator,
+      icons: ["Settings", "PuzzlePiece", "Globe", "Download"]
+         .map(|name| mana_icon(ix, name).unwrap_or(rows.gear)),
+   })
+}
+
+fn category_descriptor(steps: &[Step], ix: &Index<'_>, key: &[u8]) -> Found<(usize, usize)> {
+   steps
+      .iter()
+      .enumerate()
+      .find_map(|(at, step)| {
+         let Op::Addr { target, .. } = step.op else {
+            return None;
+         };
+         category_kind(ix, target, key).map(|_| (at, target))
+      })
+      .ok_or_else(|| {
+         format!(
+            "sidebar category {} not found",
+            String::from_utf8_lossy(key)
+         )
+      })
+}
+
+fn category_kind(ix: &Index<'_>, addr: usize, key: &[u8]) -> Option<usize> {
+   let kind = ix.image.read_usize(addr)?;
+   let text = ix.image.read_usize(addr + 8)?;
+   let len = ix.image.read_usize(addr + 16)?;
+   (kind <= 1 && len == key.len() && ix.image.read(text, len) == Some(key)).then_some(kind)
 }
 
 #[expect(
@@ -406,7 +517,7 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       .into_iter()
       .flat_map(|slot| ix.loads_of(slot..slot + 1))
       .map(|(site, _)| site);
-   let mut headers = ix
+   let headers = ix
       .call_sites(name.start)
       .into_iter()
       .chain(through)
@@ -420,9 +531,7 @@ pub fn settings_title(ix: &Index<'_>, page_offset: usize) -> Found<SettingsTitle
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
-   headers.sort_unstable();
-   headers.dedup();
-   let header = ix.func(one("settings header", &headers)?)?;
+   let header = ix.func(only(headers, "settings header")?)?;
    let call = header
       .steps()
       .iter()
@@ -456,6 +565,17 @@ fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
          .is_some_and(|at| image.read(at, 1).is_some())
    };
    let text = |at: Option<usize>, len: Option<usize>| image.read(at?, len?);
+   let run = |slot: usize, step: usize, holds: &dyn Fn(usize) -> bool| {
+      let mut start = slot;
+      while start.checked_sub(step).is_some_and(holds) {
+         start -= step;
+      }
+      let mut end = slot;
+      while holds(end) {
+         end += step;
+      }
+      (start, end)
+   };
    // Record tables are `(ptr, len)` pairs the index already holds; only
    // Windows' split tables need the whole-image scans.
    let records = ix
@@ -468,14 +588,7 @@ fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
       .flat_map(|at| image.pointers_to(at));
    for slot in records.chain(anywhere) {
       // Windows: a run of pointers right after a run of as many lengths.
-      let mut start = slot;
-      while start.checked_sub(width).is_some_and(points) {
-         start -= width;
-      }
-      let mut end = slot;
-      while points(end) {
-         end += width;
-      }
+      let (start, end) = run(slot, width, &points);
       let count = (end - start) / width;
       if let Some(lengths) = start.checked_sub(count * width) {
          let name_of = |index: usize| {
@@ -499,14 +612,7 @@ fn mana_icon(ix: &Index<'_>, name: &str) -> Found<u16> {
          if !record(slot + stride) || !slot.checked_sub(stride).is_some_and(record) {
             continue;
          }
-         let mut start = slot;
-         while start.checked_sub(stride).is_some_and(record) {
-            start -= stride;
-         }
-         let mut end = slot;
-         while record(end) {
-            end += stride;
-         }
+         let (start, end) = run(slot, stride, &record);
          let name_of = |index: usize| {
             let at = start + index * stride;
             text(image.read_usize(at), image.read_usize(at + width))
@@ -608,10 +714,47 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OptimisticDelete {
    /// The one other caller of callees only the handler and it call.
-   pub sibling: usize,
+   pub sibling:     usize,
+   pub sibling_ids: DeleteIds,
    /// `Store::delete_message`, which the message menu runs, and its copies
    /// for other message maps, sorted.
-   pub deletes: Vec<usize>,
+   pub deletes:     Vec<usize>,
+   pub deletes_ids: DeleteIds,
+}
+
+/// Where a delete takes the channel and message ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DeleteIds {
+   /// `(store, ids: &[&u64; 2], meta)`.
+   Array,
+   /// `(store, keys, key_count, channel: &u64, message: &u64, meta)`, from
+   /// build 2383.
+   Args,
+}
+
+/// [`DeleteIds::Args`] when `func` uses its fourth argument, which the
+/// three-argument form never has.
+fn delete_ids(ix: &Index<'_>, func: &Func<'_>) -> DeleteIds {
+   let Some(channel) = ix.isa.arg(3) else {
+      return DeleteIds::Array;
+   };
+   let mut uses = false;
+   flow::follow(ix.isa, &func.steps(), channel, |step, holds| {
+      uses |= match step.op {
+         Op::Load { base, .. } | Op::Offset { base, .. } => holds(base),
+         Op::Move { src, .. } => holds(src),
+         Op::Store {
+            value: Value::Reg(value),
+            ..
+         } => holds(value),
+         _ => false,
+      };
+   });
+   if uses {
+      DeleteIds::Args
+   } else {
+      DeleteIds::Array
+   }
 }
 
 /// `Store::delete_message` and its sibling, from the `MESSAGE_DELETE` handler.
@@ -619,9 +762,10 @@ pub struct OptimisticDelete {
 /// A sibling shares at least 4 callees with the handler, one of them called
 /// by nothing else. The delete takes the sibling's lock, its first call, and
 /// then removes through the handler's map delete, the shared callee with the
-/// fewest callers beyond two, right after the call the sibling makes before
-/// it. Other siblings exist, and only the store's has such a delete. A copy
-/// makes the same calls but one, its map's removal (every build seen has one).
+/// fewest callers beyond two, some time after the call the sibling makes
+/// right before it (2383 calls more in between). Other siblings exist, and
+/// only the store's has such a delete. A copy makes the same calls but one,
+/// its map's removal (every build seen has one).
 pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<OptimisticDelete> {
    const SHARED: usize = 4;
    // The map deletes have under 10 call sites on every build seen, allocators
@@ -666,17 +810,15 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
          .filter_map(|callee| Some((*callee, parents.get(callee)?)))
          .filter(|(_, callers)| callers.len() > 2)
          .min_by_key(|(_, callers)| callers.len())?;
-      let before_remove = |calls: &[usize]| {
-         let until = calls.iter().position(|&callee| callee == remove)?;
-         calls[..until].last().copied()
-      };
-      let last = before_remove(&calls)?;
+      let until = |calls: &[usize]| calls.iter().position(|&callee| callee == remove);
+      let last = *calls[..until(&calls)?].last()?;
       let deletes = callers
          .iter()
          .filter(|func| func.start != handler.start && func.start != sibling.start)
          .filter(|func| {
             let calls = func.calls();
-            calls.first() == Some(&lock) && before_remove(&calls) == Some(last)
+            calls.first() == Some(&lock)
+               && until(&calls).is_some_and(|until| calls[..until].contains(&last))
          })
          .map(|func| func.start)
          .collect::<Vec<_>>();
@@ -722,7 +864,12 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
       .collect::<Vec<_>>();
    deletes.sort_unstable();
    deletes.dedup();
-   Ok(OptimisticDelete { sibling, deletes })
+   Ok(OptimisticDelete {
+      sibling,
+      sibling_ids: delete_ids(ix, &ix.func(sibling)?),
+      deletes_ids: delete_ids(ix, &delete),
+      deletes,
+   })
 }
 
 /// [`optimistic_delete`] from the gateway registry's `MESSAGE_DELETE` entry.
@@ -730,4 +877,23 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
    let registry = ix.registry()?;
    let id = registry.id("MESSAGE_DELETE").ok_or("no MESSAGE_DELETE")?;
    optimistic_delete(ix, ix.func(registry.entry(id).handler)?)
+}
+
+/// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.
+///
+/// The one function that loads both its `layer-trap-` focus-trap id and
+/// `settings-layer`. It draws above `Workspace::render_overlays`, so plugin
+/// modals opened over Settings go inside it.
+pub fn settings_layer(ix: &Index<'_>) -> Found<usize> {
+   const LAYER: &[u8] = b"settings-layer";
+   let names_layer = |func: &Func<'_>| {
+      func
+         .loads()
+         .into_iter()
+         .any(|target| ix.image.read(target, LAYER.len()) == Some(LAYER))
+   };
+   ix.literal(b"layer-trap-")
+      .filter(names_layer)
+      .one("settings layer render")
+      .map(|func| func.start)
 }

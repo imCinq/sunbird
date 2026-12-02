@@ -30,15 +30,6 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
    Found,
-   desktop::{
-      self,
-      DmRow,
-      Gpui,
-      GpuiLayout,
-      MessageContextMenu,
-      Modal,
-      TextFields,
-   },
    index::{
       Index,
       Isa,
@@ -73,7 +64,22 @@ use phoenix_sigs::{
          self,
          DismissStack,
       },
-      gpui,
+      favorite_media::{
+         self,
+         FavoriteMedia,
+      },
+      fields::{
+         self,
+         TextFields,
+      },
+      gpui::{
+         self,
+         Gpui,
+      },
+      gpui_layout::{
+         self,
+         GpuiLayout,
+      },
       mana_theme::{
          self,
          ManaTheme,
@@ -85,15 +91,24 @@ use phoenix_sigs::{
       },
       menu::{
          self,
+         MessageMenu,
          SubmenuLayout,
       },
       message::{
          self,
          MessageRow,
       },
+      modal::{
+         self,
+         Modal,
+      },
       rail::{
          self,
          List,
+      },
+      rows::{
+         self,
+         DmRow,
       },
       selectable::{
          self,
@@ -145,14 +160,21 @@ impl<'img> LazyIndex<'img> {
       self.image
    }
 
-   /// [`phoenix_sigs::locate::hookable`], which on x86-64 reads only the
-   /// image, so a warm start never builds the index for it.
+   /// [`phoenix_sigs::locate::hookable`] read from the image, so a warm start
+   /// never builds the index for it.
    pub fn hookable(&self, func: usize) -> Found<String> {
       #[cfg(target_arch = "x86_64")]
-      return phoenix_sigs::desktop::entry_moved(self.image, func)
+      return locate::entry_moved(self.image, func)
          .map(|moved| format!("{func:#x} ({moved} bytes moved)"));
       #[cfg(not(target_arch = "x86_64"))]
-      phoenix_sigs::locate::hookable(self, func)
+      match self.image.function_bounds(func) {
+         Some((start, end)) if start == func => {
+            phoenix_sigs::locate::opening_hookable(self.image, func, end)
+               .map(|()| format!("{func:#x}"))
+         },
+         // A leaf missing from the unwind table, which only the index lists.
+         _ => phoenix_sigs::locate::hookable(self, func),
+      }
    }
 }
 
@@ -212,25 +234,22 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
 pub static BUILD_EXPIRY: Locator<BuildExpiry> =
    Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
 pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
-pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("desktop::gpui_layouts", |ix| {
-   desktop::gpui_layouts(ix.image(), &GPUI.get(ix)?)
+pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("gpui_layout::gpui_layouts", |ix| {
+   gpui_layout::gpui_layouts(ix, &GPUI.get(ix)?)
 });
-pub static MODAL: Locator<Modal> = Locator::new("desktop::modal", |ix| {
+pub static MODAL: Locator<Modal> = Locator::new("modal::modal", |ix| {
    let layout = GPUI_LAYOUTS.get(ix)?;
-   desktop::modal(ix.image(), GPUI.get(ix)?.div_into_any, &layout.div)
+   modal::modal(ix, GPUI.get(ix)?.div_into_any, &layout.div)
 });
-pub static TEXT_FIELDS: Locator<TextFields> = Locator::new("desktop::text_fields", |ix| {
-   desktop::text_fields(ix.image())
-});
-pub static ANIMATION_FRAME: Locator<usize> = Locator::new("desktop::animation_frame", |ix| {
-   desktop::animation_frame(ix.image())
-});
-pub static MESSAGE_CONTEXT_MENU: Locator<MessageContextMenu> =
-   Locator::new("desktop::message_context_menu", |ix| {
-      desktop::message_context_menu(ix.image())
+pub static TEXT_FIELDS: Locator<TextFields> =
+   Locator::new("fields::text_fields", |ix| fields::text_fields(ix));
+pub static ANIMATION_FRAME: Locator<usize> =
+   Locator::new("modal::animation_frame", |ix| modal::animation_frame(ix));
+pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
+   Locator::new("menu::message_context_menu", |ix| {
+      menu::message_context_menu(ix)
    });
-pub static DM_ROW: Locator<DmRow> =
-   Locator::new("desktop::dm_row", |ix| desktop::dm_row(ix.image()));
+pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(target_os = "linux")]
 pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
    Locator::new("locate::linux_primary_display", |ix| {
@@ -254,6 +273,10 @@ pub static PANE_COMMANDS: Locator<PaneCommands> =
 pub static AVATAR_VIEWER: Locator<AvatarViewer> =
    Locator::new("media_viewer::avatar_viewer", |ix| {
       media_viewer::avatar_viewer(ix)
+   });
+pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
+   Locator::new("favorite_media::favorite_media", |ix| {
+      favorite_media::favorite_media(ix)
    });
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
@@ -284,15 +307,10 @@ pub static MESSAGE_ROW: Locator<MessageRow> =
 pub fn prefetch(ix: &LazyIndex<'_>) {
    let locators: &[&dyn Prefetch] = &[
       &ACCESS_GATE,
-      #[cfg(x86_desktop)]
       &TEXT_FIELDS,
-      #[cfg(x86_desktop)]
       &ANIMATION_FRAME,
-      #[cfg(x86_desktop)]
       &MESSAGE_CONTEXT_MENU,
-      #[cfg(x86_desktop)]
       &DM_ROW,
-      #[cfg(x86_desktop)]
       &MODAL,
       #[cfg(target_os = "linux")]
       &PRIMARY_DISPLAY,
@@ -307,6 +325,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &PANE_COMMANDS,
       &SCENE_DRAW,
       &AVATAR_VIEWER,
+      &FAVORITE_MEDIA,
       &PENDING_COUNTS,
       &SELECTABLE,
       &RAIL_ITEM,

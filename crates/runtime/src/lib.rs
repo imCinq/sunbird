@@ -85,6 +85,7 @@ pub use platform::{
    Platform,
    Rendered,
    ShortcutSpec,
+   TapModifiers,
    Tweak,
    UiRefusal,
    WasmAction,
@@ -172,6 +173,23 @@ static STAFF: AtomicBool = AtomicBool::new(false);
 #[must_use]
 pub fn state() -> Option<&'static State> {
    STATE.get()
+}
+
+/// Whether the notice `name` has not been shown for `value` yet.
+///
+/// Records that it now is, so a notice shows once per value (once per
+/// supported Discord build, say). False when nothing can be recorded, so a
+/// notice never repeats on every start.
+#[must_use]
+pub fn first_time(name: &str, value: &str) -> bool {
+   let Some(state) = state() else {
+      return false;
+   };
+   let path = state.home.join(format!("{name}.shown"));
+   if std::fs::read_to_string(&path).is_ok_and(|shown| shown == value) {
+      return false;
+   }
+   atomic_file::replace(&path, value.as_bytes()).is_ok()
 }
 
 /// The platform [`start`] runs on.
@@ -307,11 +325,41 @@ pub enum Control {
       options: Vec<Choice>,
       chosen:  String,
    },
+   /// Any number of options, in the order the plugin listed them.
+   Multi {
+      options: Vec<Choice>,
+      chosen:  Vec<String>,
+   },
    Number(f64),
    Button,
 }
 
-/// One option of a select setting.
+impl Control {
+   /// What picking option `option` sets, a select's value or a multiselect's
+   /// choices with that option toggled.
+   #[must_use]
+   pub fn pick(&self, option: usize) -> Option<Chosen> {
+      match self {
+         Self::Select { options, .. } => {
+            options
+               .get(option)
+               .map(|choice| Chosen::Text(choice.value.clone()))
+         },
+         Self::Multi { options, chosen } => {
+            let value = &options.get(option)?.value;
+            let next = options
+               .iter()
+               .filter(|choice| chosen.contains(&choice.value) != (choice.value == *value))
+               .map(|choice| choice.value.clone())
+               .collect();
+            Some(Chosen::List(next))
+         },
+         Self::Switch(_) | Self::Text(_) | Self::Secret(_) | Self::Number(_) | Self::Button => None,
+      }
+   }
+}
+
+/// One option of a select or multiselect setting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
    pub value: String,
@@ -325,6 +373,7 @@ pub enum Chosen {
    Switch(bool),
    Number(f64),
    Text(String),
+   List(Vec<String>),
 }
 
 /// The engine when no other thread holds it, for callers that must not wait.
@@ -515,10 +564,11 @@ pub fn wasm_sticker_pick(sticker: u64, channel: Option<u64>) -> bool {
 }
 
 /// What the wasm plugins asking about double taps start on `message`, the
-/// message's JSON. Blocks on each plugin in turn.
+/// message's JSON. `None` modifiers means a touch gesture. Blocks on each
+/// plugin in turn.
 #[must_use]
-pub fn wasm_double_tap(message: &str) -> Option<Gesture> {
-   wasm::actions::double_tapped(message)
+pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
+   wasm::actions::double_tapped(message, modifiers)
 }
 
 /// Passes what the user did on wasm page `page` to the plugin that opened it.

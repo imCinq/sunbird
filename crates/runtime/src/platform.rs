@@ -79,13 +79,20 @@ pub enum Tweak {
    KeepDmCalls,
    NoAfkMove,
    SaveAvatars,
+   FavoriteMedia,
    CollapseChannels,
    StayAfterForward,
    NoHaptics,
    SpotifyKeepPlayingInVoice,
    SpotifyKeepActivityWhenIdle,
    UnlockStreamQuality,
+   /// The message hover bar shows this many quick reactions.
+   QuickReactions(u8),
 }
+
+/// The name of [`Tweak::QuickReactions`] before its count, like
+/// `quick-reactions-5`.
+const QUICK_REACTIONS: &str = "quick-reactions-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -98,13 +105,17 @@ impl FromStr for Tweak {
          "keep-dm-calls" => Self::KeepDmCalls,
          "no-afk-move" => Self::NoAfkMove,
          "save-avatars" => Self::SaveAvatars,
+         "favorite-media" => Self::FavoriteMedia,
          "collapse-channels" => Self::CollapseChannels,
          "stay-after-forward" => Self::StayAfterForward,
          "no-haptics" => Self::NoHaptics,
          "spotify-keep-playing-in-voice" => Self::SpotifyKeepPlayingInVoice,
          "spotify-keep-activity-when-idle" => Self::SpotifyKeepActivityWhenIdle,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
-         _ => return Err(()),
+         _ => {
+            let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
+            return count.parse().map(Self::QuickReactions).map_err(drop);
+         },
       })
    }
 }
@@ -384,6 +395,13 @@ pub enum Picker {
 pub enum Gesture {
    Reply,
    Edit,
+}
+
+/// Keyboard state captured before dispatching a desktop double click.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TapModifiers {
+   pub ctrl:  bool,
+   pub shift: bool,
 }
 
 /// What a phone draws in place of gg sans.

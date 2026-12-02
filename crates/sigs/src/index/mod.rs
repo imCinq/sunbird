@@ -23,6 +23,7 @@ use std::{
 use phoenix_hook::{
    arm64::Insn,
    image::Image,
+   sorted,
 };
 
 pub use crate::index::op::{
@@ -164,16 +165,29 @@ impl<'img> Index<'img> {
    /// A call target outside every listed function starts one, which ends at
    /// the next listed start.
    fn add_leaves(&mut self) {
-      let mut tables = self.build_tables(&self.functions);
-      let mut leaves = tables
-         .calls
-         .0
-         .iter()
-         .map(|&r| self.base + (r >> 32) as usize)
-         .filter(|&target| self.function(target).is_none() && self.image.is_code(target))
-         .collect::<Vec<usize>>();
-      leaves.sort_unstable();
-      leaves.dedup();
+      let tables = self.build_tables(&self.functions);
+      // The calls are sorted by target, so one walk along the sorted functions
+      // finds each target's function.
+      let (mut leaves, mut listed, mut previous) = (Vec::new(), 0, None);
+      for r in &tables.calls.0 {
+         let target = self.base + (r >> 32) as usize;
+         if previous.replace(target) == Some(target) {
+            continue;
+         }
+         while self
+            .functions
+            .get(listed)
+            .is_some_and(|&(start, _)| start <= target)
+         {
+            listed += 1;
+         }
+         let inside = listed
+            .checked_sub(1)
+            .is_some_and(|last| target < self.functions[last].1);
+         if !inside && self.image.is_code(target) {
+            leaves.push(target);
+         }
+      }
       let mut added = Vec::with_capacity(leaves.len());
       for (at, &start) in leaves.iter().enumerate() {
          let next_listed = self.functions[self
@@ -193,14 +207,15 @@ impl<'img> Index<'img> {
             added.push((start, end));
          }
       }
-      let more = self.build_tables(&added);
-      for (into, from) in [
-         (&mut tables.calls, more.calls),
-         (&mut tables.addrs, more.addrs),
-      ] {
-         into.0.extend(from.0);
-         into.0.sort_unstable();
+      if added.is_empty() {
+         drop(self.tables.set(tables));
+         return;
       }
+      let more = self.build_tables(&added);
+      let tables = Tables {
+         calls: Refs(sorted::join(vec![tables.calls.0, more.calls.0])),
+         addrs: Refs(sorted::join(vec![tables.addrs.0, more.addrs.0])),
+      };
       self.functions.extend(added);
       self.functions.sort_unstable();
       drop(self.tables.set(tables));
@@ -265,11 +280,12 @@ impl<'img> Index<'img> {
          let target = u32::try_from(target.checked_sub(self.base)?).ok()?;
          Some(u64::from(target) << 32 | u64::from(site))
       };
-      let (mut calls, mut addrs) = (Vec::new(), Vec::new());
-      for (part_calls, part_addrs) in across(functions, |part| {
+      let (calls, addrs): (Vec<_>, Vec<_>) = across(functions, |part| {
          let (mut calls, mut addrs) = (Vec::new(), Vec::new());
+         let mut steps = Vec::new();
          for &(start, end) in part {
-            for step in op::decode_refs(self.image, self.isa, start, end) {
+            op::decode_into(self.image, self.isa, start, end, usize::MAX, false, &mut steps);
+            for &step in &steps {
                match step.op {
                   Op::Call(target) => calls.extend(pack(step.at, target)),
                   Op::Jump(target) if !(start..end).contains(&target) => {
@@ -282,16 +298,15 @@ impl<'img> Index<'img> {
                }
             }
          }
+         calls.sort_unstable();
+         addrs.sort_unstable();
          (calls, addrs)
-      }) {
-         calls.extend(part_calls);
-         addrs.extend(part_addrs);
-      }
-      calls.sort_unstable();
-      addrs.sort_unstable();
+      })
+      .into_iter()
+      .unzip();
       Tables {
-         calls: Refs(calls),
-         addrs: Refs(addrs),
+         calls: Refs(sorted::join(calls)),
+         addrs: Refs(sorted::join(addrs)),
       }
    }
 
@@ -335,9 +350,29 @@ impl<'img> Index<'img> {
       )
    }
 
+   /// [`Index::loaders`] with each arm64 outlined stub replaced by its
+   /// callers, as ELF builds outline a load with the call it feeds.
+   #[must_use]
+   pub fn flat_loaders(&self, targets: Range<usize>) -> Funcs<'_> {
+      let sites = self.loaders(targets).into_iter().flat_map(|func| {
+         if self.outlined(func.start, 12).is_some() {
+            self.call_sites(func.start)
+         } else {
+            vec![func.start]
+         }
+      });
+      self.funcs(sites.collect::<Vec<_>>())
+   }
+
    /// The sites that load an address in `targets`, with the address.
    pub fn loads_of(&self, targets: Range<usize>) -> Vec<(usize, usize)> {
       self.range(&self.tables().addrs, targets).collect()
+   }
+
+   /// Every call and every tail jump out of a function, `(site, target)`,
+   /// sorted by target.
+   pub fn all_calls(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+      self.range(&self.tables().calls, 0..usize::MAX)
    }
 
    /// The call sites of `callee`.
@@ -359,10 +394,20 @@ impl<'img> Index<'img> {
             Isa::X86_64 { .. } => 15,
          };
       let starts = across(&self.functions, |part| {
+         let mut head = Vec::new();
          part
             .iter()
             .filter(|&&(start, end)| {
-               keep(&op::decode_head(self.image, self.isa, start, end.min(start + bytes), steps))
+               op::decode_into(
+                  self.image,
+                  self.isa,
+                  start,
+                  end.min(start + bytes),
+                  steps,
+                  true,
+                  &mut head,
+               );
+               keep(&head)
             })
             .map(|&(start, _)| start)
             .collect::<Vec<_>>()
@@ -373,10 +418,10 @@ impl<'img> Index<'img> {
       self.funcs(starts)
    }
 
-   /// Where `needle` sits in any segment.
+   /// Where the string or constant `needle` sits, per [`Image::find_data`].
    #[must_use]
    pub fn text(&self, needle: &[u8]) -> Vec<usize> {
-      self.image.find_bytes(needle)
+      self.image.find_data(needle)
    }
 
    /// The functions that load the string literal holding `needle`. Each hit

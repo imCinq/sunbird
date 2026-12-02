@@ -32,7 +32,7 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
   ```
 
-- **macOS (Apple silicon):** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once.
+- **macOS (Apple silicon):** run the command below. It installs a separate Sunbird app that starts a re-signed copy of Discord Phoenix with the mod loaded, keeps the copy and loader up to date, and leaves Discord's own app untouched. The copy may ask you to sign in once. If banners or Dock badges are missing, open **System Settings → Notifications**, select **Discord Phoenix** (or **Sunbird** if listed), and turn on **Allow Notifications** and **Badge application icon**.
 
   ```sh
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh
@@ -63,6 +63,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`dearrow`](plugins/dearrow) | Replaces YouTube titles and thumbnails in embeds using DeArrow |
 | [`fakenitro`](plugins/fakenitro) | Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones |
 | [`fix-embeds`](plugins/fix-embeds) | Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds |
+| [`keyword-notify`](plugins/keyword-notify) | Notifies you when someone says one of your keywords or regexes in the servers you pick |
 | [`message-latency`](plugins/message-latency) | Flags messages with high send latency |
 | [`message-logger`](plugins/message-logger) | Keeps deleted messages and edit history |
 | [`no-reply-mention`](plugins/no-reply-mention) | Stops your replies from pinging the person you reply to |
@@ -96,6 +97,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`collapse-channels`](plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
 | [`desktop-themes`](plugins/desktop-themes) | Live `.theme.css` themes on Desktop Phoenix |
 | [`hide-composer-buttons`](plugins/hide-composer-buttons) | Hides extra buttons in the message bar (Gift, Voice Message, etc.) |
+| [`no-accidental-calls`](plugins/no-accidental-calls) | Hides the call buttons at the top of a DM, so a stray tap can't ring someone |
 | [`no-blocked-messages`](plugins/no-blocked-messages) | Hides messages from blocked (and optionally ignored) users completely |
 | [`no-haptics`](plugins/no-haptics) | Disables haptic feedback and vibration across the app |
 | [`no-pending-count`](plugins/no-pending-count) | Hides the badge counts of incoming friend requests and message requests (Desktop) |
@@ -245,6 +247,11 @@ Most people only need the site above. To build Sunbird itself, start with the la
 
 <details>
 <summary>Build commands</summary>
+
+On Linux and Apple silicon macOS, `nix build` builds the patcher CLI by default.
+Use `nix run .#patcher` or `nix run .#sigscan` to run either CLI.
+`nix build .#patcher-web` puts the browser patcher in `result/pkg/`.
+`nix build .#plugins` puts the public plugin bundles and their index in `result/plugins/`.
 
 - **Android (Linux with Nix):**
 

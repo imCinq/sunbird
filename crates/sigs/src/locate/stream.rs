@@ -8,6 +8,7 @@ use crate::{
       Func,
       Index,
       Op,
+      Reg,
    },
 };
 
@@ -72,7 +73,8 @@ fn has_imms(func: Func<'_>, imms: &[u64]) -> bool {
 
 /// Within three calls of the `"Stream in HD resolution"` banner (past
 /// Windows' `__chkstk` probe), either the function calling one feature check
-/// for both stream features, or the feature check called with the high one.
+/// for both stream features (build 2383 makes one call with `high_quality +
+/// 0x0D`), or the feature check called with the high one.
 fn locate_hd(ix: &Index<'_>) -> Found<HdGate> {
    let banner = ix
       .literal(b"Stream in HD resolution")
@@ -86,6 +88,7 @@ fn locate_hd(ix: &Index<'_>) -> Found<HdGate> {
       near.extend(inner);
    }
    let imms = STREAM_FEATURES.map(u64::from);
+   let arg = ix.isa.arg(1).ok_or("no second argument register")?;
    let checks: Vec<usize> = near
       .iter()
       .copied()
@@ -96,13 +99,13 @@ fn locate_hd(ix: &Index<'_>) -> Found<HdGate> {
                .iter()
                .any(|call| calls.iter().filter(|&other| other == call).count() >= 2)
                && has_imms(func, &imms)
+               || offsets_feature(func, arg)
          })
       })
       .collect();
    if !checks.is_empty() {
       return crate::one("stream HD check", &checks).map(HdGate::Check);
    }
-   let arg = ix.isa.arg(1).ok_or("no second argument register")?;
    let features: BTreeSet<usize> = near
       .iter()
       .filter_map(|&at| {
@@ -125,6 +128,23 @@ fn locate_hd(ix: &Index<'_>) -> Found<HdGate> {
    .map(HdGate::Feature)
 }
 
+/// Whether `func` calls with `arg` set to a register plus the mid stream
+/// feature, which near the banner only `can_use_hd_stream` does.
+fn offsets_feature(func: Func<'_>, arg: Reg) -> bool {
+   let mut feature = false;
+   for step in func.steps() {
+      match step.op {
+         Op::Offset { reg, offset, .. } if reg == arg => {
+            feature = offset == isize::from(STREAM_FEATURES[0]);
+         },
+         Op::Call(_) if feature => return true,
+         Op::Call(_) => feature = false,
+         _ => {},
+      }
+   }
+   false
+}
+
 /// Every function reading the requirements table (arm64 unrolls its loops, so
 /// they point anywhere inside it). `meetsApplicationStreamRequirements` is the
 /// one opening with two byte reads off `&Perks`, and `perks(out, store)` is
@@ -132,7 +152,7 @@ fn locate_hd(ix: &Index<'_>) -> Found<HdGate> {
 fn locate_perks(ix: &Index<'_>) -> Found<(usize, u8, u8)> {
    let users: BTreeSet<usize> = ix
       .image
-      .find_bytes(&TABLE_HEAD)
+      .find_data(&TABLE_HEAD)
       .into_iter()
       .flat_map(|table| ix.loads_of(table..table + TABLE_LEN))
       .filter_map(|(site, _)| Some(ix.function(site)?.start))

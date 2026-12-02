@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Sunbird for Desktop Phoenix on Linux: a launcher that preloads the
 # loader into Discord, and a desktop entry for it. Discord's own files stay
-# untouched, so its updates never undo Sunbird.
+# untouched apart from its desktop entry, so its updates never undo Sunbird.
 #
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- /path/to/Discord.AppImage
@@ -17,12 +17,14 @@ set -eu
 site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 home=$data/sunbird
-entry=$data/applications/sunbird.desktop
+# Discord rewrites this entry on every start while it has X-Discord-AppImage.
+entry=$data/applications/com.discord.libdiscord.desktop
+old_entry=$data/applications/sunbird.desktop
 gate_entry=$data/applications/sunbird-gate-only.desktop
 
 if [ "${1:-}" = --uninstall ]; then
    # The login entry Sunbird's settings add (`crates/ui-desktop/src/linux.rs`).
-   rm -rf "$home" "$entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
+   rm -rf "$home" "$entry" "$old_entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
    echo "Sunbird is uninstalled. Discord itself was not changed."
    exit 0
 fi
@@ -37,7 +39,7 @@ while :; do
    shift
 done
 # A refresh keeps the menu entry starting without the runtime if it did.
-if [ -n "$launcher_only" ] && grep -q '^Exec=.* --no-runtime' "$entry" 2>/dev/null; then
+if [ -n "$launcher_only" ] && grep -qs '^Exec=.* --no-runtime' "$entry" "$old_entry"; then
    no_runtime=1
 fi
 
@@ -165,8 +167,12 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
 fi
 unset SUNBIRD_SELF_UPDATED
 if [ -n "\$version" ] && [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; then
+   # A captive portal's page would otherwise replace the loader, and ld.so
+   # skips a preload it can't map, starting Discord without Sunbird.
+   want=\$(printf '%s\\n' "\$manifest" | sed -n "s/.*\"\$loader\": *\([0-9]*\).*/\1/p")
    tmp=\$(mktemp "\$home/libphoenix.so.XXXXXX")
-   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/\$loader"; then
+   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/\$loader" &&
+      [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
       mv "\$tmp" "\$home/libphoenix.so"
       echo "\$version" >"\$home/version"
    else
@@ -174,6 +180,13 @@ if [ -n "\$version" ] && [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)"
    fi
 fi
 [ "\${1:-}" = --update ] && exit 0
+# Without the loader Discord would only show its access gate.
+if [ ! -f "\$home/libphoenix.so" ]; then
+   msg="Sunbird hasn't been downloaded yet. Check your connection and open Sunbird again."
+   command -v notify-send >/dev/null 2>&1 && notify-send -a Sunbird Sunbird "\$msg"
+   echo "\$msg" >&2
+   exit 1
+fi
 while [ "\${1:-}" = --no-runtime ] || [ "\${1:-}" = --gate-only ]; do
    export SUNBIRD_GATE_ONLY=1
    shift
@@ -200,8 +213,7 @@ if [ -n "\$pids" ] && [ -z "\$sunbird" ]; then
       sleep 0.5
    done
 fi
-[ -f "\$home/libphoenix.so" ] &&
-   export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
+export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 EOF
 if [ -n "$runner" ]; then
    echo "exec $(q "$runner") \"\$discord\" \"\$@\"" >>"$home/sunbird.new"
@@ -221,6 +233,7 @@ fi
 
 exec_args=
 [ -n "$no_runtime" ] && exec_args=" --no-runtime"
+rm -f "$old_entry"
 cat >"$entry" <<EOF
 [Desktop Entry]
 Type=Application

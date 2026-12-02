@@ -8,52 +8,24 @@ use std::sync::{
    PoisonError,
 };
 
-use phoenix_hook::image::Image;
-use phoenix_sigs::desktop;
+use phoenix_sigs::locate::{
+   CodePatch,
+   apply_all,
+   composer::composer_gift,
+};
 
-/// `jne rel32`, and `nop; jmp rel32` to the same place on x86-64.
-const SHOWN: [u8; 2] = [0x0F, 0x85];
-const HIDDEN: [u8; 2] = [0x90, 0xE9];
-
-struct Patch {
-   site:   usize,
-   shown:  [u8; 4],
-   hidden: [u8; 4],
-   len:    usize,
-}
-
-static GIFT: OnceLock<Patch> = OnceLock::new();
+static GIFT: OnceLock<CodePatch> = OnceLock::new();
 /// Plugins holding the gift button hidden.
 static HIDERS: Mutex<usize> = Mutex::new(0);
 
 /// Finds the gift button's branch from [`crate::prepare`], while the locator
 /// indexes are built.
-pub fn install(image: &Image<'static>) {
-   if crate::X86_CODE {
-      match crate::located::get("desktop::composer_gift", || desktop::composer_gift(image)) {
-         Ok(site) if image.read(site, 2) == Some(&SHOWN[..]) => {
-            let _ = GIFT.set(Patch {
-               site,
-               shown: [SHOWN[0], SHOWN[1], 0, 0],
-               hidden: [HIDDEN[0], HIDDEN[1], 0, 0],
-               len: 2,
-            });
-         },
-         Ok(site) => log::warn!("composer gift: {site:#x} is no jne"),
-         Err(err) => log::warn!("composer gift: {err}, the gift button stays"),
-      }
-   } else {
-      match phoenix_sigs::macos::composer_gift(image) {
-         Ok(gift) => {
-            let _ = GIFT.set(Patch {
-               site:   gift.site,
-               shown:  gift.shown.to_le_bytes(),
-               hidden: gift.hidden.to_le_bytes(),
-               len:    4,
-            });
-         },
-         Err(err) => log::warn!("composer gift: {err}, the gift button stays"),
-      }
+pub fn install(ix: &crate::located::LazyIndex<'_>) {
+   match crate::located::get("composer::composer_gift", || composer_gift(ix)) {
+      Ok(patch) => {
+         let _ = GIFT.set(patch);
+      },
+      Err(err) => log::warn!("composer gift: {err}, the gift button stays"),
    }
 }
 
@@ -70,15 +42,11 @@ pub fn hide_gift(hide: bool) -> bool {
       hiders.saturating_sub(1)
    };
    if (*hiders > 0) != (next > 0) {
-      let bytes = if hide {
-         &patch.hidden[..patch.len]
-      } else {
-         &patch.shown[..patch.len]
-      };
       // SAFETY: all patch bytes lie in one aligned word, which the locator
       // checked, so a thread at the branch reads the old or the new opcode
       // whole.
-      if let Err(err) = unsafe { state.image.write_code(patch.site, bytes) } {
+      let written = unsafe { apply_all(&state.image, std::slice::from_ref(patch), hide) };
+      if let Err(err) = written {
          log::error!("composer gift: {err}");
          return false;
       }

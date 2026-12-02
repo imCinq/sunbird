@@ -8,18 +8,12 @@
 
 use std::ffi::c_void;
 
-#[cfg(desktop_locators)]
-pub mod desktop;
 #[cfg(feature = "file")] pub mod file;
-#[cfg(desktop_locators)]
-pub mod gateway_send;
-#[cfg(desktop_locators)]
-pub mod http;
 pub mod index;
+#[cfg(desktop_locators)]
+pub mod layout;
 pub mod ios;
 pub mod locate;
-#[cfg(desktop_locators)]
-pub mod macos;
 pub mod registry;
 
 /// What a locator found, or why this build does not match it.
@@ -35,6 +29,14 @@ fn one<T: Copy>(what: &str, found: &[T]) -> Found<T> {
       [only] => Ok(*only),
       _ => Err(format!("{what} matched {} times", found.len())),
    }
+}
+
+/// The one distinct value in `found`, or how many there were.
+#[cfg(desktop_locators)]
+fn only<T: Copy + Ord>(mut found: Vec<T>, what: &str) -> Found<T> {
+   found.sort_unstable();
+   found.dedup();
+   one(what, &found)
 }
 
 /// `flag_override: Option<_>` in the store state, as the byte offsets of its
